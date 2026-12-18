@@ -212,6 +212,14 @@ class AfcToolchanger(afcUnit):
         if any(tool.fan_name for tool in tools):
             self._register_fan_commands()
 
+    def mounted_tool_name(self) -> Optional[str]:
+        """
+        Name of the active tool, saved to the vars file for units that set `persist_active_tool`.
+
+        :return Optional[str]: Name of the active tool, None if no tool is active
+        """
+        return self.active_tool.name if self.active_tool is not None else None
+
     def _unit_tools(self) -> List[AFCExtruder]:
         """
         Extruders that belong to this toolchanger unit.
@@ -246,6 +254,14 @@ class AfcToolchanger(afcUnit):
         if (self.swapping
             or tool is self.active_tool):
             return
+        self._adopt_tool(tool)
+
+    def _adopt_tool(self, tool: AFCExtruder) -> None:
+        """
+        Makes a tool the active one so its offsets and fan apply.
+
+        :param tool: Tool mounted on the toolhead
+        """
         self._set_active_tool(tool)
         self.transform.tool = tool
         self.gcode_move.reset_last_position()
@@ -604,6 +620,7 @@ class AfcToolchanger(afcUnit):
             self.transform.tool = new_tool
             self.gcode_move.reset_last_position()
             self.afc.run_script("RESTORE_GCODE_STATE NAME=_afc_toolchange MOVE=0", gcmd=gcmd)
+            self.afc.save_vars()
         except self.printer.command_error as e:
             self._recover_from_swap_error(state_saved, gcmd)
             error_str = f"Tool change failed on {self.name}: {e}"
@@ -626,6 +643,7 @@ class AfcToolchanger(afcUnit):
         if state_saved:
             self.gcode_move.reset_last_position()
             self.afc.run_script("RESTORE_GCODE_STATE NAME=_afc_toolchange MOVE=0", gcmd=gcmd)
+        self.afc.save_vars()
 
     def _start_position(self, tool: Optional[AFCExtruder]) -> Dict[str, float]:
         """
