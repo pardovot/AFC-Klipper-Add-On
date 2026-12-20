@@ -2933,6 +2933,15 @@ class TestAfcCFSClearErrorOutsidePrint:
         assert msgs(unit) == [("debug", "CFS CFS_1: box reports 0x16 outside a print, "
                                         "resetting its mode")]
 
+    def test_other_error_on_a_loaded_box_is_cleared(self):
+        unit, (lane, _) = self._unit()
+        lane.tool_loaded = True
+        lane.extruder_obj.lane_loaded = "lane1"
+        unit._clear_error_outside_print(P.ST_EXTRUDE_ERR8)
+        assert unit.reset_box_mode.call_count == 1
+        assert msgs(unit) == [("debug", "CFS CFS_1: box reports EXTRUDE_ERR8 outside a print, "
+                                        "resetting its mode")]
+
     def test_runout_on_the_loaded_slot_is_left_alone(self):
         unit, (lane, _) = self._unit()
         lane.tool_loaded = True
