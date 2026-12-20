@@ -224,6 +224,11 @@ DISCOVERY_ROUNDS = 8   # two per possible box: room to resend an address whose a
 # this often.
 KEEPALIVE_INTERVAL = 30.0
 
+# How often a load checks the toolhead sensor while the box feeds. Stage 6 has to follow the
+# sensor quickly: the box latches EXTRUDE_ERR8 once its wheel stalls for 500 ms against the
+# extruder gears.
+TOOLHEAD_SENSOR_CHECK_INTERVAL = 0.01
+
 # Slot bits, physical left-to-right. AFC lane index 1..4 maps to A..D.
 SLOT_BITS = (0x01, 0x02, 0x04, 0x08)
 SLOT_LETTERS = ("A", "B", "C", "D")
@@ -1354,11 +1359,9 @@ class afcCFS(afcUnit):
         # Abort stage 5 early if the measuring wheel hasn't moved for this long
         self.stage5_stall_time = config.getfloat("stage5_stall_time", 8.0, minval=1.)
         self.stage5_stall_distance = config.getfloat("stage5_stall_distance", 2.0, minval=0.)
-        # Toolhead-side prime moves interleaved with stages 6 and 7. Stock firmware:
-        # 10mm @ 35mm/min, then 5mm @ 10mm/min. Stock runs that slow second push only
-        # as a fallback; 600 mm/min loaded reliably on a K1 Max and saves ~30 s a load.
-        # The box holds EXTRUDE_ERR8 (slot light red) from the toolhead sensor until
-        # stage 6, so prime1 at 300 mm/min keeps that to ~2 s instead of ~17 s.
+        # Toolhead-side prime moves after stage 6, the second one before stage 7. Stock
+        # firmware: 10mm @ 35mm/min, then 5mm @ 10mm/min. Stock runs that slow second push
+        # only as a fallback; 600 mm/min loaded reliably on a K1 Max and saves ~30 s a load.
         self.prime1_length = config.getfloat("prime1_length", 10.0, minval=0.)
         self.prime1_speed = config.getfloat("prime1_speed", 300.0, above=0.)  # mm/min
         self.prime2_length = config.getfloat("prime2_length", 5.0, minval=0.)
@@ -2361,7 +2364,8 @@ class afcCFS(afcUnit):
     def _stage5_feed(self, lane: AFCLane) -> Tuple[Any, ...]:
         """
         Poll EXTRUDE_PROCESS stage 5 (the box motor runs while we poll) until
-        the toolhead sensor trips. Stops early on timeout or when the measuring
+        the toolhead sensor trips, which is also watched between polls so stage 6
+        can follow at once. Stops early on timeout or when the measuring
         wheel has made no new progress for stage5_stall_time. Progress is the
         distance from the first reading, so a wheel bouncing back and forth
         doesn't count as moving.
@@ -2402,7 +2406,24 @@ class afcCFS(afcUnit):
                     return False, f"measuring wheel stalled at {wheel:.1f}mm"
             self.load_reports[lane.name]["stage5_polls"] = polls
             self.load_reports[lane.name]["wheel"] = wheel
-            self._pause(self.stage5_poll_interval)
+            if self._wait_for_toolhead_sensor(lane, self.stage5_poll_interval):
+                return True, f"toolhead sensor triggered after {polls} polls"
+
+    def _wait_for_toolhead_sensor(self, lane: AFCLane, seconds: float) -> bool:
+        """
+        Pause up to seconds, returning as soon as the toolhead sensor sees filament.
+
+        :param lane: lane to act on
+        :param seconds: longest wait
+        :return bool: True if the sensor triggered
+        """
+        deadline = self.reactor.monotonic() + seconds
+        while self.reactor.monotonic() < deadline:
+            if self._toolhead_sensor(lane):
+                return True
+            self.reactor.pause(min(deadline,
+                                   self.reactor.monotonic() + TOOLHEAD_SENSOR_CHECK_INTERVAL))
+        return False
 
     def _box_cleanup(self) -> None:
         """
@@ -2472,15 +2493,15 @@ class afcCFS(afcUnit):
             self.clear_latched_error()
             return False, detail
 
-        # Handoff: the toolhead extruder grabs the filament while the box
+        # Handoff: stage 6 at once, like stock, before the box's wheel stalls against the
+        # extruder gears, then the toolhead extruder grabs the filament while the box
         # finishes its stages.
-        self._trace_box_state(lane, "toolhead")
-        if self.prime1_length > 0:
-            self._e_move(self.prime1_length, self.prime1_speed, "prime 1")
-        self._trace_box_state(lane, "prime1")
         reply = self.extrude_stage(bits, 0x06)
         self.load_reports[lane.name]["stage6"] = P.status_name(reply.status if reply else None)
         self._trace_box_state(lane, "stage6")
+        if self.prime1_length > 0:
+            self._e_move(self.prime1_length, self.prime1_speed, "prime 1")
+        self._trace_box_state(lane, "prime1")
         if self.prime2_length > 0:
             self._e_move(self.prime2_length, self.prime2_speed, "prime 2")
         self._trace_box_state(lane, "prime2")
@@ -2520,7 +2541,7 @@ class afcCFS(afcUnit):
 
     # Load follows the stock sequence tomaspakosta/k1c-cfs-klipper validated on
     # hardware: connection motor -> tighten -> EXTRUDE_PROCESS stages 0, 4, 5
-    # (until the toolhead sensor trips) -> prime -> stage 6 -> prime -> stage
+    # (until the toolhead sensor trips) -> stage 6 -> prime -> prime -> stage
     # 7 -> mark slot PRINT. Unload cuts, runs RETRUDE start, retracts the
     # extruder, then RETRUDE finish reels the slot back.
     cmd_AFC_CFS_TOOL_LOAD_help = "Load a CFS lane into the toolhead"
