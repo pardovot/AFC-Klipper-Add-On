@@ -1,7 +1,7 @@
 # A box left in error by an earlier session (0x16, red slot) is set idle when AFC
 # connects to it, like stock does, instead of staying red until the next load.
 DICTIONARY stm32h723.dict
-CONFIG afc_cfs_left_in_error.cfg
+CONFIG afc_cfs_connect.cfg
 
 PREP
 REACTOR_PAUSE DELAY=1

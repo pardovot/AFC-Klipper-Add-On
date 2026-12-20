@@ -1,7 +1,7 @@
 # A stuck spool (0x52) during a print pauses it. AFC_RESUME sets the box idle and
 # back to print mode so it refills the buffer again, then resumes.
 DICTIONARY stm32h723.dict
-CONFIG afc_cfs.cfg
+CONFIG afc_cfs_enwind.cfg
 
 PREP
 REACTOR_PAUSE DELAY=1

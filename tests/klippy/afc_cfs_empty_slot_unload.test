@@ -2,7 +2,7 @@
 # filament still at the toolhead sensor the lane stays loaded without an error or a
 # pause, and once only a stub is left the unload just marks it unloaded.
 DICTIONARY stm32h723.dict
-CONFIG afc_cfs.cfg
+CONFIG afc_cfs_empty_slot_unload.cfg
 
 PREP
 REACTOR_PAUSE DELAY=1
