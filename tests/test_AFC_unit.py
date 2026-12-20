@@ -322,6 +322,19 @@ class TestOnFilamentRemove:
         unit.printer.send_event.assert_not_called()
 
 
+class TestBeforeResume:
+    def test_returns_none_and_has_no_side_effects(self):
+        unit = _make_unit()
+        unit.printer.send_event = MagicMock()
+        gcmd = MagicMock()
+
+        result = unit.before_resume(gcmd)
+
+        assert result is None
+        assert gcmd.method_calls == []
+        unit.printer.send_event.assert_not_called()
+
+
 class TestFinishUnload:
     def test_returns_none_and_has_no_side_effects(self):
         unit = _make_unit()
