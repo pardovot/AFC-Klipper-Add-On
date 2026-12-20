@@ -1076,6 +1076,15 @@ class afcUnit:
         """
         return
 
+    def before_resume(self, gcmd: AFCGcmd) -> None:
+        """
+        Called by AFC_RESUME before the user's resume macro. No-op by default; units can
+        override to recover from a fault of their own that paused the print.
+
+        :param gcmd: command context the recovery is run through
+        """
+        return
+
     def move_to_hub(self, lane: AFCLane, dist: float,
                     dir: MoveDirection, use_homing: bool=True,
                     speed_mode: SpeedMode=SpeedMode.HUB,

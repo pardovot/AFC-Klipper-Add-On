@@ -159,6 +159,7 @@ ST_RETRUDE_ERR2 = 0x13
 ST_RETRUDE_ERR7 = 0x1A
 ST_UPDATE_STATE = 0x30  # informational, not an error
 ST_RUNOUT = 0x50        # GET_BOX_STATE in print mode: the active slot's inlet is empty
+ST_ENWIND = 0x52        # print mode: the loaded spool is stuck or tangled, refill stopped
 
 STATUS_NAMES = {
     ST_OK: "OK",
@@ -174,6 +175,7 @@ STATUS_NAMES = {
     ST_RETRUDE_ERR7: "RETRUDE_ERR7",
     ST_UPDATE_STATE: "UPDATE_STATE",
     ST_RUNOUT: "RUNOUT",
+    ST_ENWIND: "ENWIND",
 }
 
 # SET_BOX_MODE mode byte
@@ -1458,6 +1460,8 @@ class afcCFS(afcUnit):
         self._last_heartbeat = 0.0
         self._last_request = 0.0
         self._boot_wait_done = False
+        # Lane whose stuck spool (enwind) paused the print, until the resume recovers it
+        self._enwind_lane: Optional[str] = None
         self._operation_depth = 0
         self._quiet_requests = False
         self._poll_timer = None
@@ -2025,7 +2029,9 @@ class afcCFS(afcUnit):
                 self._last_heartbeat = eventtime
                 self.heartbeat()
                 if not self.bus.operation_active:
-                    self._clear_error_outside_print(self.read_box_status())
+                    status = self.read_box_status()
+                    self._clear_error_outside_print(status)
+                    self._check_enwind(status, gcmd="callback")
             if not self.bus.operation_active:
                 mask = self.read_material_mask()
                 if mask is not None:
@@ -2061,6 +2067,50 @@ class afcCFS(afcUnit):
         self.logger.debug(f"CFS {self.name}: box reports {P.status_name(status)} outside a "
                           f"print, resetting its mode")
         self.reset_box_mode()
+
+    def _check_enwind(self, status: Optional[int], *, gcmd: AFCGcmd) -> None:
+        """
+        Pause the print when the box reports the loaded spool stuck or tangled. The box stops
+        refilling the buffer until it is reset, so the print would run dry. before_resume
+        recovers it.
+
+        :param status: GET_BOX_STATE status, or None
+        :param gcmd: command context the pause is run through
+        """
+        if not self.afc.function.in_print():
+            self._enwind_lane = None         # print over: nothing left to recover
+            return
+        lane = self.loaded_lane()
+        if (status != P.ST_ENWIND
+            or lane is None
+            or self._enwind_lane is not None):
+            return
+        self._enwind_lane = lane.name
+        self._lane_trace(lane, "enwind")
+        msg = (f"CFS {lane.name} (slot {P.slot_letter(lane.index)}): the spool is stuck or "
+               f"tangled. Free it so it turns freely, then resume: the box is reset and the "
+               f"nozzle purged first")
+        self.afc.error.AFC_error(msg, pause=True, gcmd=gcmd)
+
+    def before_resume(self, gcmd: AFCGcmd) -> None:
+        """
+        After an enwind pause: idle then print mode again, like stock's retry, so the box
+        refills the buffer, then AFC's poop/wipe so what oozed while paused stays out of the
+        print.
+
+        :param gcmd: command context the purge is run through
+        """
+        if self._enwind_lane is None:
+            return
+        lane = self.lanes.get(self._enwind_lane)
+        self._enwind_lane = None
+        if lane is None:
+            return
+        self.set_box_mode(P.MODE_IDLE)
+        self.set_box_mode(P.MODE_PRINT, P.slot_bit(lane.index))
+        self._lane_trace(lane, "enwind_recovered")
+        self.logger.info(f"CFS {lane.name}: box reset after the stuck spool, purging")
+        self.afc.do_poop_kick_wipe(lane, lane.extruder_obj, gcmd=gcmd)
 
     def _mirror_presence(self, mask: int, *, gcmd: AFCGcmd) -> None:
         """

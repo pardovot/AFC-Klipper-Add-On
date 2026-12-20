@@ -930,6 +930,33 @@ class TestCmdAfcResume:
         call_arg = afc.gcode.run_script_from_command.call_args[0][0]
         assert err.AFC_RENAME_RESUME_NAME in call_arg
 
+    def test_paused_lets_each_unit_recover_before_the_resume_macro(self):
+        err, afc = _make_afc_error()
+        afc.function.is_paused.return_value = True
+        afc.last_gcode_position = [0.0, 0.0, 0.0, 0.0]
+        afc.gcode_move.last_position = [0.0, 0.0, 0.0]
+        afc.move_z_pos = MagicMock()
+        afc.restore_pos = MagicMock()
+        order = MagicMock()
+        afc.units = {"Turtle_1": order.turtle, "CFS_1": order.cfs}
+        afc.gcode.run_script_from_command = order.run_script
+        from tests.conftest import MockGCodeCommand
+        gcmd = MockGCodeCommand()
+        err.set_error_state = MagicMock()
+        err.cmd_AFC_RESUME(gcmd)
+        assert [c[0] for c in order.mock_calls] == ["turtle.before_resume", "cfs.before_resume",
+                                                   "run_script"]
+        assert order.turtle.before_resume.call_args == ((gcmd,), {})
+        assert order.cfs.before_resume.call_args == ((gcmd,), {})
+
+    def test_not_paused_leaves_the_units_alone(self):
+        err, afc = _make_afc_error()
+        afc.function.is_paused.return_value = False
+        unit = MagicMock()
+        afc.units = {"CFS_1": unit}
+        err.cmd_AFC_RESUME(MagicMock())
+        unit.before_resume.assert_not_called()
+
     def test_paused_z_below_threshold_calls_move_z_pos(self):
         """Independent coverage of the `last_position[2] <= move_z_pos`
         operand of `is_homed(for_move=True) and last_position[2] <= move_z_pos`
