@@ -4788,6 +4788,33 @@ class TestAfcCFSCmdToolUnload:
         assert unit.afc.run_script.calls == [(("AFC_CFS_LEAVE_PURGE",), {"gcmd": cmd})]
         assert lane.status == AFCLaneState.NONE
 
+    def test_unit_unload_lane_of_an_empty_slot_leaves_the_box_alone(self):
+        unit, lane = self._unit()
+        lane.status = AFCLaneState.TOOLED
+        unit.afc.run_script = Recorder()
+        unit._empty_slot_unload = Recorder(result=True)
+        cmd = gcmd()
+        assert unit.unit_unload_lane(lane, lane.extruder_obj, gcmd=cmd) is True
+        assert unit._empty_slot_unload.calls == [((lane,), {"gcmd": cmd})]
+        assert not unit._retract_to_box.called
+        assert not unit.afc.run_script.called
+        assert lane.status == AFCLaneState.TOOLED
+
+    def test_unit_unload_lane_of_an_empty_slot_can_fail(self):
+        unit, lane = self._unit()
+        unit._empty_slot_unload = Recorder(result=False)
+        assert unit.unit_unload_lane(lane, lane.extruder_obj, gcmd=gcmd()) is False
+        assert not unit._retract_to_box.called
+
+    def test_command_on_an_empty_slot_leaves_the_box_alone(self):
+        unit, lane = self._unit()
+        unit._empty_slot_unload = Recorder(result=True)
+        cmd = gcmd()
+        unit.cmd_AFC_CFS_TOOL_UNLOAD(lane, cmd)
+        assert unit._empty_slot_unload.calls == [((lane,), {"gcmd": cmd})]
+        assert not unit._run_cutter_sequence.called
+        assert not unit._retract_to_box.called
+
     def test_unit_unload_lane_without_post_macro(self):
         unit, lane = self._unit()
         lane._load_state = True
@@ -4815,13 +4842,94 @@ class TestAfcCFSCmdToolUnload:
         unit._retract_to_box = Recorder(raises=RuntimeError("serial gone"))
         cmd = gcmd()
         unit.cmd_AFC_CFS_TOOL_UNLOAD(lane, cmd)
-        assert unit.box.keys() == [(1, P.SET_BOX_MODE, b"\x00\x01")]
+        assert unit.box.keys() == [(1, P.GET_FILAMENT_SENSOR_STATE, b"\x00"),
+                                   (1, P.SET_BOX_MODE, b"\x00\x01")]
         debug = [m for lvl, m in msgs(unit) if lvl == "debug"]
         assert debug[0].startswith("Traceback") and debug[0].rstrip().endswith(
             "RuntimeError: serial gone")
         assert debug[1] == "CFS lane1: unload error: serial gone"
         self._failed(unit, lane, "unload failed: error: serial gone", gcmd=cmd)
         assert unit._operation_depth == 0
+
+
+class TestAfcCFSEmptySlotUnload:
+    def _unit(self, mask=0b0000, toolhead=True, next_lane=None):
+        unit, (lane,) = ready_unit()
+        if mask is None:
+            unit.box.reply(P.GET_FILAMENT_SENSOR_STATE, None, None)
+        else:
+            unit.box.reply(P.GET_FILAMENT_SENSOR_STATE,
+                           frame(P.GET_FILAMENT_SENSOR_STATE, bytes([mask])))
+        sensor(lane, toolhead)
+        lane._load_state = True
+        unit.afc.next_lane_load = next_lane
+        unit._mark_tool_state = Recorder()
+        return unit, lane
+
+    def test_box_offline(self):
+        unit, lane = self._unit()
+        unit.online = False
+        assert unit._empty_slot_unload(lane, gcmd=gcmd()) is None
+        assert unit.box.sent == []
+
+    def test_slot_unknown(self):
+        unit, lane = self._unit(mask=None)
+        assert unit._empty_slot_unload(lane, gcmd=gcmd()) is None
+        assert not unit._mark_tool_state.called
+        assert unit.trace.events == []
+
+    def test_slot_has_filament(self):
+        unit, lane = self._unit(mask=0b0001)
+        assert unit._empty_slot_unload(lane, gcmd=gcmd()) is None
+        assert lane._load_state is True
+        assert not unit._mark_tool_state.called
+
+    def test_only_a_stub_left(self):
+        unit, lane = self._unit(toolhead=False)
+        cmd = gcmd()
+        assert unit._empty_slot_unload(lane, gcmd=cmd) is True
+        assert lane._load_state is False
+        assert unit._mark_tool_state.calls == [((lane,), {"loaded": False, "gcmd": cmd})]
+        assert unit.trace.events == [("empty_slot_unload", {"lane": "lane1", "slot": "A",
+                                                            "left_in_tube": False})]
+        assert msgs(unit) == [("info", "CFS lane1: slot A is empty and the toolhead sensor is "
+                                       "clear, nothing to unload")]
+        assert unit.box.fns() == [P.GET_FILAMENT_SENSOR_STATE]
+
+    def test_plain_unload_keeps_the_tail_loaded(self):
+        unit, lane = self._unit()
+        cmd = gcmd()
+        assert unit._empty_slot_unload(lane, gcmd=cmd) is True
+        assert lane._load_state is True
+        assert unit._mark_tool_state.calls == [((lane,), {"loaded": True, "gcmd": cmd})]
+        assert unit.trace.events == [("empty_slot_unload", {"lane": "lane1", "slot": "A",
+                                                            "left_in_tube": True,
+                                                            "next_lane": None})]
+        assert msgs(unit) == [("info", "CFS lane1: slot A is empty, so the filament left in the "
+                                       "tube stays loaded. The next print with lane1 uses it "
+                                       "up, or pull it out at the toolhead and unload lane1 "
+                                       "again")]
+        assert not unit.afc.error.handle_lane_failure.called
+        assert unit.box.fns() == [P.GET_FILAMENT_SENSOR_STATE]
+
+    def test_reload_of_the_same_lane_keeps_the_tail_loaded(self):
+        unit, lane = self._unit(next_lane="lane1")
+        assert unit._empty_slot_unload(lane, gcmd=gcmd()) is True
+        assert unit._mark_tool_state.calls[0][1]["loaded"] is True
+
+    def test_tool_change_fails(self):
+        unit, lane = self._unit(next_lane="lane3")
+        cmd = gcmd()
+        assert unit._empty_slot_unload(lane, gcmd=cmd) is False
+        message = ("slot A is empty, so the filament left in the tube can't go back into the "
+                   "box. Pull it out at the toolhead, unload lane1 again, then load lane3")
+        unit.afc.error.handle_lane_failure.assert_called_once_with(
+            lane, f"CFS lane1: {message}", gcmd=cmd)
+        assert msgs(unit) == [("error", f"CFS lane1 (slot A): {message}")]
+        assert not unit._mark_tool_state.called
+        assert unit.trace.events[0] == ("empty_slot_unload", {"lane": "lane1", "slot": "A",
+                                                              "left_in_tube": True,
+                                                              "next_lane": "lane3"})
 
 
 class TestAfcCFSMarkToolState:
