@@ -867,6 +867,7 @@ _ROOT = pathlib.Path(__file__).parent.parent
 _KLIPPER_PATH = pathlib.Path(os.environ.get("KLIPPER_PATH", str(_ROOT / "klipper")))
 _AFC_EXTRAS = _ROOT / "extras"
 _TESTING_PLUGIN_SRC = _ROOT / "tests" / "klippy_testing_plugin.py"
+_CFS_BOX_SIM_SRC = _ROOT / "tests" / "klippy_cfs_box_sim.py"
 
 
 def pytest_sessionstart(session):
@@ -884,7 +885,8 @@ def pytest_sessionstart(session):
     # Symlink each AFC_*.py module into Klipper's extras directory so that
     # "from extras.AFC_xxx import ..." resolves correctly inside klippy.
     if klippy_extras.exists():
-        for src in sorted(_AFC_EXTRAS.glob("AFC*.py")):
+        # AFC_CFS also imports temperature_afc
+        for src in sorted([*_AFC_EXTRAS.glob("AFC*.py"), _AFC_EXTRAS / "temperature_afc.py"]):
             dst = klippy_extras / src.name
             if not dst.exists():
                 os.symlink(src.resolve(), dst)
@@ -896,6 +898,12 @@ def pytest_sessionstart(session):
     if not plugin_link.exists() and _TESTING_PLUGIN_SRC.exists():
         os.symlink(_TESTING_PLUGIN_SRC.resolve(), plugin_link)
         linked.append(plugin_link)
+
+    # The simulated CFS box loads when [cfs_box_sim] appears in a config.
+    sim_link = klippy_extras / "cfs_box_sim.py"
+    if not sim_link.exists() and _CFS_BOX_SIM_SRC.exists():
+        os.symlink(_CFS_BOX_SIM_SRC.resolve(), sim_link)
+        linked.append(sim_link)
 
     session._afc_klippy_links = linked
 

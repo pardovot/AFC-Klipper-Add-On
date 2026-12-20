@@ -1,0 +1,19 @@
+# A box left in error by an earlier session (0x16, red slot) is set idle when AFC
+# connects to it, like stock does, instead of staying red until the next load.
+DICTIONARY stm32h723.dict
+CONFIG afc_cfs_left_in_error.cfg
+
+PREP
+REACTOR_PAUSE DELAY=1
+G28
+SET_ATTR OBJECT=extruder ATTR=heater.min_extrude_temp VALUE=-50.0
+SET_ATTR OBJECT="AFC_lane lane1" ATTR=extruder_temp VALUE=1.0
+
+ASSERT TEST="{ printer['cfs_box_sim'].mode == 'idle' }"
+ASSERT TEST="{ '04:0001' in printer['cfs_box_sim'].frames }"
+
+# An error latched later, with no print running, is cleared by the poll.
+CFS_SIM ERROR=12
+REACTOR_PAUSE DELAY=1.5
+ASSERT TEST="{ printer['cfs_box_sim'].mode == 'idle' }"
+ASSERT TEST="{ not printer['pause_resume'].is_paused }"
