@@ -172,6 +172,7 @@ class CfsExtruder:
         self.tool_end_state = False
         self.buffer_name: Optional[str] = None
         self.fila_tool_start: Optional[Any] = None
+        self.enable_runout = True
         self.filament_sensor_obj: Optional[Any] = None
         self.tool_stn = 60.0
         self.tool_stn_unload = 0.0

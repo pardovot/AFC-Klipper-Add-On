@@ -2018,6 +2018,8 @@ class AFCLane:
             sensor_name = sensor if sensor else "toolhead"
             if not sensor_obj.runout_helper.sensor_enabled:
                 self.logger.warning(f"{sensor_name} runout has been detected, but pause and runout detection has been disabled")
+            elif self.unit_obj.handle_toolhead_runout(self, gcmd=gcmd):
+                return
             elif (self.runout_lane is not None
                   and self.extruder_obj.is_standalone()):
                 # TODO: For now this only works for standalone toolheads, more reboust toolhead
