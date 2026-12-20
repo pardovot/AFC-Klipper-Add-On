@@ -231,6 +231,10 @@ KEEPALIVE_INTERVAL = 30.0
 # extruder gears.
 TOOLHEAD_SENSOR_CHECK_INTERVAL = 0.01
 
+# After a runout, stock idles the box and turns auto preload back on this long after the hub
+# path sensor stops seeing the tail (measured in captures of the stock firmware).
+RUNOUT_REARM_DELAY = 67.0
+
 # Slot bits, physical left-to-right. AFC lane index 1..4 maps to A..D.
 SLOT_BITS = (0x01, 0x02, 0x04, 0x08)
 SLOT_LETTERS = ("A", "B", "C", "D")
@@ -1462,6 +1466,11 @@ class afcCFS(afcUnit):
         self._boot_wait_done = False
         # Lane whose stuck spool (enwind) paused the print, until the resume recovers it
         self._enwind_lane: Optional[str] = None
+        # Runout: the lane printing the filament left in the tube, when the hub path was first
+        # seen clear of it, and whether the box has been readied for a spool put back in
+        self._tail_lane: Optional[str] = None
+        self._tail_clear_since: Optional[float] = None
+        self._tail_rearmed = False
         self._operation_depth = 0
         self._quiet_requests = False
         self._poll_timer = None
@@ -2040,6 +2049,7 @@ class afcCFS(afcUnit):
                 connected = self.read_connected_mask()
                 if connected is not None:
                     self._mirror_connections(connected)
+                self._rearm_after_runout(eventtime)
             if not self.bus.operation_active:
                 self.read_buffer_state()
                 self._queue_startup_tag_reads()
@@ -2131,6 +2141,35 @@ class afcCFS(afcUnit):
             self._traced_mask = mask
         for lane in self.lanes.values():
             self.update_lane_presence(lane, bool(mask & P.slot_bit(lane.index)), gcmd=gcmd)
+
+    def _rearm_after_runout(self, now: float) -> None:
+        """
+        Once the tail of a slot that ran out has left the box: idle, tightening off and auto
+        preload on, like stock, so a spool put back in that slot is drawn in for the refill.
+        A box in print mode ignores a new spool. The tail is forgotten once no print runs.
+
+        :param now: reactor time
+        """
+        if not self.afc.function.in_print():
+            self._tail_lane = None
+        lane = self.lanes.get(self._tail_lane) if self._tail_lane else None
+        if (lane is None
+            or self._tail_rearmed):
+            return
+        if lane._load_state:                 # tail still in the hub path
+            self._tail_clear_since = None
+            return
+        if self._tail_clear_since is None:
+            self._tail_clear_since = now
+            return
+        if now - self._tail_clear_since < RUNOUT_REARM_DELAY:
+            return
+        self._tail_rearmed = True
+        self.set_box_mode(P.MODE_IDLE)
+        self.tighten_up(False)
+        self.pre_loading(P.PRELOAD_OPEN)
+        self._lane_trace(lane, "runout_rearm")
+        self.logger.debug(f"CFS {lane.name}: tail has left the box, auto preload on")
 
     def _mirror_connections(self, mask: int) -> None:
         """
@@ -2400,14 +2439,112 @@ class afcCFS(afcUnit):
             if (lane.tool_loaded
                 and self.afc.function.is_printing()):
                 self._lane_trace(lane, "runout", runout_lane=lane.runout_lane)
-                if lane.runout_lane is not None:
-                    # The tail is still in the path; let AFC's infinite spool decide.
+                if self._toolhead_runout_armed(lane):
+                    self._start_tail(lane)
+                elif lane.runout_lane is not None:
                     lane._perform_infinite_runout(gcmd=gcmd)
                 else:
                     lane._perform_pause_runout(gcmd=gcmd)
             elif not lane.tool_loaded:
                 lane.set_unloaded(gcmd=gcmd)
         self.afc.save_vars()
+
+    # Runout
+
+    @staticmethod
+    def _toolhead_runout_armed(lane: AFCLane) -> bool:
+        """
+        Whether AFC will see the toolhead sensor run out on this lane's extruder, which ends
+        printing the tail.
+
+        :param lane: lane to act on
+        :return bool: True if toolhead runout detection is on
+        """
+        extruder = lane.extruder_obj
+        sensor = extruder.fila_tool_start
+        return bool(extruder.enable_runout
+                    and sensor is not None
+                    and sensor.runout_helper.sensor_enabled)
+
+    def _start_tail(self, lane: AFCLane) -> None:
+        """
+        The loaded slot ran out: keep printing the filament still in the tube. The refill
+        happens when the toolhead sensor runs out (handle_toolhead_runout).
+
+        :param lane: lane that ran out
+        """
+        self._tail_lane = lane.name
+        self._tail_clear_since = None
+        self._tail_rearmed = False
+        slot = P.slot_letter(lane.index)
+        after = (f"switch to {lane.runout_lane}" if lane.runout_lane is not None
+                 else "pause")
+        self.logger.info(f"CFS {lane.name}: slot {slot} ran out, printing the filament left in "
+                         f"the tube. Put a spool back in slot {slot} to carry on with it, "
+                         f"otherwise AFC will {after} when the toolhead sensor runs out")
+
+    def handle_toolhead_runout(self, lane: AFCLane, gcmd: AFCGcmd) -> bool:
+        """
+        The tail of a slot that ran out has passed the toolhead sensor: pause and load the
+        same slot if a spool went back in, else the runout lane, then resume. The bit of
+        tail left in the extruder is pushed out by the new filament, so nothing is cut or
+        unloaded.
+
+        :param lane: lane loaded in the toolhead
+        :param gcmd: command context this runout was triggered through
+        :return bool: True if this was the end of a tail and it was handled here
+        """
+        if self._tail_lane != lane.name:
+            return False
+        self._tail_lane = None
+        target = self._refill_target(lane)
+        self._lane_trace(lane, "refill", target=target.name if target is not None else None)
+        slot = P.slot_letter(lane.index)
+        if target is None:
+            lane.set_tool_unloaded(normal_toolchange=True, gcmd=gcmd)
+            lane._load_state = False
+            self.afc.save_vars()
+            msg = (f"CFS {lane.name}: slot {slot} ran out and no runout lane has filament. "
+                   f"Put a spool in, load it with its T command, then resume")
+            self.afc.error.AFC_error(msg, pause=True, gcmd=gcmd)
+            return True
+        self.afc.error.pause_resume.send_pause_command()
+        self.afc.save_pos()
+        lane.set_tool_unloaded(normal_toolchange=True, gcmd=gcmd)
+        lane._load_state = False
+        self.afc.save_vars()
+        self.logger.info(f"CFS {lane.name}: filament from slot {slot} used up, loading "
+                         f"{target.name}")
+        self.afc.CHANGE_TOOL(target, restore_pos=False, gcmd=gcmd)
+        if self.afc.error_state:
+            return True
+        if target is not lane:
+            lane.set_unloaded(gcmd=gcmd)
+            self.afc.run_script(f"AFC_SWAP_MAPPING FROM={lane.name} TO={target.name}",
+                                gcmd=gcmd)
+        self.afc.restore_pos()
+        self.afc.error.pause_resume.send_resume_command()
+        return True
+
+    def _refill_target(self, lane: AFCLane) -> Optional[AFCLane]:
+        """
+        The lane to load after a runout: the same slot if a spool is back in it, else its
+        runout lane if that has filament.
+
+        :param lane: lane that ran out
+        :return Optional[AFCLane]: lane to load, or None
+        """
+        mask = self.read_material_mask()
+        if (mask is not None
+            and mask & P.slot_bit(lane.index)):
+            return lane
+        if lane.runout_lane is None:
+            return None
+        target = self.afc.lanes.get(lane.runout_lane)
+        if (target is None
+            or not target.prep_state):
+            return None
+        return target
 
     # Tool load
 

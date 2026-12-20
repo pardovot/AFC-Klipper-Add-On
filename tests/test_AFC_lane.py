@@ -3686,7 +3686,28 @@ class TestHandleToolheadRunout:
         lane.extruder_obj.is_standalone = MagicMock(return_value=standalone)
         lane.set_tool_unloaded = MagicMock()
         lane.set_unloaded = MagicMock()
+        lane.unit_obj.handle_toolhead_runout.return_value = False
         return lane
+
+    def test_unit_handles_the_runout(self):
+        lane = self._make_lane_for_toolhead_runout(prep=False)
+        lane.unit_obj.handle_toolhead_runout.return_value = True
+        lane.handle_toolhead_runout("callback", sensor="tool_start")
+        lane.unit_obj.handle_toolhead_runout.assert_called_once_with(lane, gcmd="callback")
+        lane._perform_pause_runout.assert_not_called()
+        lane._perform_infinite_runout.assert_not_called()
+
+    def test_unit_leaves_the_runout_to_afc(self):
+        lane = self._make_lane_for_toolhead_runout(prep=False)
+        lane.handle_toolhead_runout("callback", sensor="tool_start")
+        lane.unit_obj.handle_toolhead_runout.assert_called_once_with(lane, gcmd="callback")
+        lane._perform_pause_runout.assert_called_once()
+
+    def test_unit_not_asked_when_the_sensor_is_disabled(self):
+        lane = self._make_lane_for_toolhead_runout(prep=False)
+        lane.extruder_obj.fila_tool_start.runout_helper.sensor_enabled = False
+        lane.handle_toolhead_runout("callback", sensor="tool_start")
+        lane.unit_obj.handle_toolhead_runout.assert_not_called()
 
     def test_not_normal_printing_state(self):
         lane = self._make_lane_for_toolhead_runout(normal_printing_state=False)

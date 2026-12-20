@@ -334,6 +334,14 @@ class TestBeforeResume:
         assert gcmd.method_calls == []
         unit.printer.send_event.assert_not_called()
 
+class TestHandleToolheadRunout:
+    def test_leaves_the_runout_to_afc(self):
+        unit = _make_unit()
+        lane = MagicMock()
+
+        assert unit.handle_toolhead_runout(lane, gcmd="callback") is False
+        assert lane.method_calls == []
+
 
 class TestFinishUnload:
     def test_returns_none_and_has_no_side_effects(self):

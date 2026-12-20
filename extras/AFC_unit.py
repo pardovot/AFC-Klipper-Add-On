@@ -1085,6 +1085,17 @@ class afcUnit:
         """
         return
 
+    def handle_toolhead_runout(self, lane: AFCLane, gcmd: AFCGcmd) -> bool:
+        """
+        Called when the toolhead sensor runs out on a lane of this unit during a print, before
+        AFC's own runout handling. Units override it to handle the runout themselves.
+
+        :param lane: lane loaded in the toolhead
+        :param gcmd: command context this runout was triggered through
+        :return bool: True if the unit handled the runout, False to leave it to AFC
+        """
+        return False
+
     def move_to_hub(self, lane: AFCLane, dist: float,
                     dir: MoveDirection, use_homing: bool=True,
                     speed_mode: SpeedMode=SpeedMode.HUB,

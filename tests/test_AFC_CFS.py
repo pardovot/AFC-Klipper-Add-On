@@ -2833,6 +2833,12 @@ class TestAfcCFSPoll:
         unit._poll(500.0)
         assert unit._check_enwind.calls == [((P.ST_ENWIND,), {"gcmd": "callback"})]
 
+    def test_rearm_checked_after_the_connection_sensors(self):
+        unit, _ = self._unit()
+        unit._rearm_after_runout = Recorder()
+        unit._poll(500.0)
+        assert unit._rearm_after_runout.calls == [((500.0,), {})]
+
     def test_heartbeat_not_due(self):
         unit, _ = self._unit()
         unit._last_heartbeat = 499.0
@@ -3066,6 +3072,69 @@ class TestAfcCFSMirrorPresence:
         unit._mirror_presence(0b0001, gcmd=MagicMock())
         unit._mirror_presence(0b0011, gcmd=MagicMock())
         assert seen == [("lane1", True), ("lane2", True)]     # lane2 never reported empty
+
+
+class TestAfcCFSRearmAfterRunout:
+    def _unit(self):
+        unit, (lane,) = unit_with()
+        unit.online = True
+        unit.afc.function.in_print.return_value = True
+        unit._tail_lane = "lane1"
+        lane._load_state = False
+        return unit, lane
+
+    def test_no_tail(self):
+        unit, _ = self._unit()
+        unit._tail_lane = None
+        unit._rearm_after_runout(500.0)
+        assert unit._tail_clear_since is None
+        assert unit.box.sent == []
+
+    def test_print_over_forgets_the_tail(self):
+        unit, _ = self._unit()
+        unit.afc.function.in_print.return_value = False
+        unit._rearm_after_runout(500.0)
+        assert unit._tail_lane is None
+        assert unit._tail_clear_since is None
+
+    def test_already_rearmed(self):
+        unit, _ = self._unit()
+        unit._tail_rearmed = True
+        unit._tail_clear_since = 100.0
+        unit._rearm_after_runout(500.0)
+        assert unit.box.sent == []
+
+    def test_tail_still_in_the_hub_path(self):
+        unit, lane = self._unit()
+        lane._load_state = True
+        unit._tail_clear_since = 400.0
+        unit._rearm_after_runout(500.0)
+        assert unit._tail_clear_since is None
+        assert unit.box.sent == []
+
+    def test_first_clear_reading_starts_the_wait(self):
+        unit, _ = self._unit()
+        unit._rearm_after_runout(500.0)
+        assert unit._tail_clear_since == 500.0
+        assert unit.box.sent == []
+
+    def test_waits_like_stock(self):
+        unit, _ = self._unit()
+        unit._tail_clear_since = 500.0
+        unit._rearm_after_runout(566.9)
+        assert unit._tail_rearmed is False
+        assert unit.box.sent == []
+
+    def test_box_readied_for_a_spool_put_back(self):
+        unit, _ = self._unit()
+        unit._tail_clear_since = 500.0
+        unit._rearm_after_runout(567.0)
+        assert unit._tail_rearmed is True
+        assert unit.box.keys() == [(1, P.SET_BOX_MODE, b"\x00\x01"),
+                                   (1, P.TIGHTEN_UP_ENABLE, b"\x00"),
+                                   (1, P.SET_PRE_LOADING, b"\x0f\x01")]
+        assert unit.trace.events == [("runout_rearm", {"lane": "lane1", "slot": "A"})]
+        assert msgs(unit) == [("debug", "CFS lane1: tail has left the box, auto preload on")]
 
 
 class TestAfcCFSMirrorConnections:
@@ -3571,6 +3640,186 @@ class TestAfcCFSUpdateLanePresence:
         unit.update_lane_presence(lane, False, gcmd=gcmd)
         assert lane._perform_infinite_runout.calls == [((), {"gcmd": gcmd})]
         assert not lane._perform_pause_runout.called
+
+    def test_runout_prints_the_tail_when_the_toolhead_sensor_watches(self):
+        unit, lane = self._unit(previous=True, tool_loaded=True, printing=True)
+        lane.runout_lane = "lane2"
+        toolhead_sensor(lane)
+        unit._start_tail = Recorder()
+        unit.update_lane_presence(lane, False, gcmd=MagicMock())
+        assert unit._start_tail.calls == [((lane,), {})]
+        assert not lane._perform_infinite_runout.called
+        assert not lane._perform_pause_runout.called
+
+
+def toolhead_sensor(lane, enabled=True):
+    """Give the lane's extruder a toolhead sensor AFC watches for runout."""
+    lane.extruder_obj.fila_tool_start = SimpleNamespace(
+        runout_helper=SimpleNamespace(sensor_enabled=enabled))
+
+
+class TestAfcCFSToolheadRunoutArmed:
+    def test_sensor_watched(self):
+        unit, (lane,) = unit_with()
+        toolhead_sensor(lane)
+        assert unit._toolhead_runout_armed(lane) is True
+
+    def test_no_toolhead_sensor(self):
+        unit, (lane,) = unit_with()
+        assert unit._toolhead_runout_armed(lane) is False
+
+    def test_toolhead_runout_off(self):
+        unit, (lane,) = unit_with()
+        toolhead_sensor(lane)
+        lane.extruder_obj.enable_runout = False
+        assert unit._toolhead_runout_armed(lane) is False
+
+    def test_sensor_disabled_in_the_gui(self):
+        unit, (lane,) = unit_with()
+        toolhead_sensor(lane, enabled=False)
+        assert unit._toolhead_runout_armed(lane) is False
+
+
+class TestAfcCFSStartTail:
+    def test_with_a_runout_lane(self):
+        unit, (lane,) = unit_with()
+        lane.runout_lane = "lane2"
+        unit._tail_clear_since = 12.0
+        unit._tail_rearmed = True
+        unit._start_tail(lane)
+        assert (unit._tail_lane, unit._tail_clear_since, unit._tail_rearmed) == (
+            "lane1", None, False)
+        assert msgs(unit) == [("info", "CFS lane1: slot A ran out, printing the filament left "
+                                       "in the tube. Put a spool back in slot A to carry on with "
+                                       "it, otherwise AFC will switch to lane2 when the toolhead "
+                                       "sensor runs out")]
+
+    def test_without_a_runout_lane(self):
+        unit, (lane,) = unit_with()
+        unit._start_tail(lane)
+        assert msgs(unit)[0][1].endswith("otherwise AFC will pause when the toolhead sensor "
+                                         "runs out")
+
+
+class TestAfcCFSHandleToolheadRunout:
+    def _unit(self, mask=0b0000, runout_lane=None):
+        unit, (lane, lane2) = unit_with(lanes=(1, 2))
+        unit.online = True
+        unit.afc.lanes = {"lane1": lane, "lane2": lane2}
+        lane.runout_lane = runout_lane
+        lane2.prep_state = True
+        lane._load_state = True
+        unit._tail_lane = "lane1"
+        unit.box.on(P.GET_FILAMENT_SENSOR_STATE,
+                    lambda req: frame(P.GET_FILAMENT_SENSOR_STATE, bytes([mask])))
+        for name in ("save_pos", "CHANGE_TOOL", "restore_pos", "run_script"):
+            setattr(unit.afc, name, Recorder())
+        unit.afc.save_vars.reset_mock()
+        lane.set_tool_unloaded = Recorder()
+        lane.set_unloaded = Recorder()
+        return unit, lane, lane2
+
+    def test_not_the_end_of_a_tail(self):
+        unit, lane, _ = self._unit()
+        unit._tail_lane = None
+        assert unit.handle_toolhead_runout(lane, gcmd=MagicMock()) is False
+        assert unit.box.sent == []
+        assert not unit.afc.CHANGE_TOOL.called
+
+    def test_spool_back_in_the_slot_is_loaded(self):
+        unit, lane, _ = self._unit(mask=0b0001, runout_lane="lane2")
+        gcmd = MagicMock()
+        assert unit.handle_toolhead_runout(lane, gcmd=gcmd) is True
+        assert unit._tail_lane is None
+        pause_resume = unit.afc.error.pause_resume
+        assert pause_resume.send_pause_command.call_count == 1
+        assert unit.afc.save_pos.call_count == 1
+        assert lane.set_tool_unloaded.calls == [((), {"normal_toolchange": True, "gcmd": gcmd})]
+        assert lane._load_state is False
+        assert unit.afc.save_vars.call_count == 1
+        assert unit.afc.CHANGE_TOOL.calls == [((lane,), {"restore_pos": False, "gcmd": gcmd})]
+        assert not lane.set_unloaded.called
+        assert not unit.afc.run_script.called               # same lane: no mapping swap
+        assert unit.afc.restore_pos.call_count == 1
+        assert pause_resume.send_resume_command.call_count == 1
+        assert unit.trace.events == [("refill", {"lane": "lane1", "slot": "A",
+                                                 "target": "lane1"})]
+        assert msgs(unit) == [("info", "CFS lane1: filament from slot A used up, loading lane1")]
+
+    def test_runout_lane_takes_over(self):
+        unit, lane, lane2 = self._unit(runout_lane="lane2")
+        gcmd = MagicMock()
+        assert unit.handle_toolhead_runout(lane, gcmd=gcmd) is True
+        assert unit.afc.CHANGE_TOOL.calls == [((lane2,), {"restore_pos": False, "gcmd": gcmd})]
+        assert lane.set_unloaded.calls == [((), {"gcmd": gcmd})]
+        assert unit.afc.run_script.calls == [
+            (("AFC_SWAP_MAPPING FROM=lane1 TO=lane2",), {"gcmd": gcmd})]
+        assert unit.afc.error.pause_resume.send_resume_command.call_count == 1
+
+    def test_failed_load_stays_paused(self):
+        unit, lane, _ = self._unit(runout_lane="lane2")
+        unit.afc.CHANGE_TOOL = Recorder()
+        unit.afc.error_state = True
+        assert unit.handle_toolhead_runout(lane, gcmd=MagicMock()) is True
+        assert not unit.afc.run_script.called
+        assert not unit.afc.restore_pos.called
+        assert unit.afc.error.pause_resume.send_resume_command.call_count == 0
+
+    def test_nothing_to_load_pauses(self):
+        unit, lane, _ = self._unit()
+        gcmd = MagicMock()
+        unit.afc.error.AFC_error = Recorder()
+        assert unit.handle_toolhead_runout(lane, gcmd=gcmd) is True
+        assert lane.set_tool_unloaded.calls == [((), {"normal_toolchange": True, "gcmd": gcmd})]
+        assert lane._load_state is False
+        assert unit.afc.save_vars.call_count == 1
+        msg = ("CFS lane1: slot A ran out and no runout lane has filament. Put a spool in, "
+               "load it with its T command, then resume")
+        assert unit.afc.error.AFC_error.calls == [((msg,), {"pause": True, "gcmd": gcmd})]
+        assert unit.afc.error.pause_resume.send_pause_command.call_count == 0
+        assert not unit.afc.CHANGE_TOOL.called
+        assert unit.trace.events == [("refill", {"lane": "lane1", "slot": "A", "target": None})]
+
+
+class TestAfcCFSRefillTarget:
+    def _unit(self, mask, runout_lane=None):
+        unit, (lane, lane2) = unit_with(lanes=(1, 2))
+        unit.online = True
+        unit.afc.lanes = {"lane1": lane, "lane2": lane2}
+        lane.runout_lane = runout_lane
+        if mask is None:
+            unit.box.reply(P.GET_FILAMENT_SENSOR_STATE, None, None)
+        else:
+            unit.box.reply(P.GET_FILAMENT_SENSOR_STATE,
+                           frame(P.GET_FILAMENT_SENSOR_STATE, bytes([mask])))
+        return unit, lane, lane2
+
+    def test_spool_back_in_the_slot(self):
+        unit, lane, _ = self._unit(0b0011, runout_lane="lane2")
+        assert unit._refill_target(lane) is lane
+
+    def test_no_runout_lane(self):
+        unit, lane, _ = self._unit(0b0010)
+        assert unit._refill_target(lane) is None
+
+    def test_no_sensor_reply_falls_back_to_the_runout_lane(self):
+        unit, lane, lane2 = self._unit(None, runout_lane="lane2")
+        lane2.prep_state = True
+        assert unit._refill_target(lane) is lane2
+
+    def test_runout_lane_unknown(self):
+        unit, lane, _ = self._unit(0b0000, runout_lane="lane9")
+        assert unit._refill_target(lane) is None
+
+    def test_runout_lane_empty(self):
+        unit, lane, lane2 = self._unit(0b0000, runout_lane="lane2")
+        lane2.prep_state = False
+        assert unit._refill_target(lane) is None
+
+    def test_runout_lane_with_filament(self):
+        unit, lane, lane2 = self._unit(0b0010, runout_lane="lane2")
+        lane2.prep_state = True
+        assert unit._refill_target(lane) is lane2
 
 
 # Tool load, cut, unload and eject
