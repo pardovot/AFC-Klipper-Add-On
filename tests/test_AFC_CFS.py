@@ -3388,9 +3388,19 @@ class TestAfcCFSStage5Feed:
         unit.reactor.on_pause.append(lambda now: sensor(lane, len(unit.box.sent) >= 3))
         assert unit._stage5_feed(lane) == (True, "toolhead sensor triggered after 3 polls")
         assert unit.box.keys() == [(1, P.EXTRUDE_PROCESS, b"\x01\x05\x00")] * 3
-        assert unit.reactor.pauses == pytest.approx([1000.4, 1000.8, 1001.2])
+        # Two full 0.4 s waits between polls in 10 ms steps, then the first step after poll 3
+        steps = [b - a for a, b in zip([1000.0] + unit.reactor.pauses, unit.reactor.pauses)]
+        assert max(steps) == pytest.approx(0.01)
+        assert unit.reactor.now == pytest.approx(1000.81)
         assert unit.load_reports["lane1"] == {"stage5_polls": 3, "wheel": 50.0}
         assert msgs(unit) == []
+
+    def test_sensor_between_polls_ends_the_feed_at_once(self):
+        unit, lane = self._unit()
+        unit.reactor.on_pause.append(lambda now: sensor(lane, now - 1000.0 > 0.045))
+        assert unit._stage5_feed(lane) == (True, "toolhead sensor triggered after 1 polls")
+        assert len(unit.box.sent) == 1
+        assert unit.reactor.now == pytest.approx(1000.05)
 
     def test_times_out(self):
         unit, lane = self._unit({"stage5_timeout": 5})
@@ -3471,6 +3481,31 @@ class TestAfcCFSStage5Feed:
         assert unit._stage5_feed(lane) == (True, "toolhead sensor triggered after 22 polls")
 
 
+class TestAfcCFSWaitForToolheadSensor:
+    def test_sensor_already_triggered(self):
+        unit, (lane,) = ready_unit()
+        sensor(lane)
+        assert unit._wait_for_toolhead_sensor(lane, 0.4) is True
+        assert unit.reactor.pauses == []
+
+    def test_returns_when_the_sensor_triggers(self):
+        unit, (lane,) = ready_unit()
+        unit.reactor.on_pause.append(lambda now: sensor(lane, len(unit.reactor.pauses) >= 3))
+        assert unit._wait_for_toolhead_sensor(lane, 0.4) is True
+        assert unit.reactor.pauses == pytest.approx([1000.01, 1000.02, 1000.03])
+
+    def test_never_triggers(self):
+        unit, (lane,) = ready_unit()
+        assert unit._wait_for_toolhead_sensor(lane, 0.025) is False
+        # 10 ms steps, the last one cut short at the deadline
+        assert unit.reactor.pauses == pytest.approx([1000.01, 1000.02, 1000.025])
+
+    def test_no_time_left(self):
+        unit, (lane,) = ready_unit()
+        assert unit._wait_for_toolhead_sensor(lane, 0.0) is False
+        assert unit.reactor.pauses == []
+
+
 class TestAfcCFSBoxCleanup:
     def test_stops_the_motors(self):
         unit, _ = ready_unit()
@@ -3516,9 +3551,8 @@ class TestAfcCFSLoadAttempt:
         assert unit.box.keys() == LOAD_START + [
             (1, P.EXTRUDE_PROCESS, b"\x01\x00\x00"),
             (1, P.EXTRUDE_PROCESS, b"\x01\x04\x00"),
-            state,
-            state,
             (1, P.EXTRUDE_PROCESS, b"\x01\x06\x00"),
+            state,
             state,
             state,
             (1, P.EXTRUDE_PROCESS, b"\x01\x07\x03"),
@@ -3528,7 +3562,7 @@ class TestAfcCFSLoadAttempt:
             (1, P.CTRL_CONNECTION_MOTOR_ACTION, b"\x00"),
             state,
         ]
-        # Prime 1 (10 mm at 300 mm/min) before stage 6, prime 2 (5 at 600) before stage 7
+        # Prime 1 (10 mm at 300 mm/min) and prime 2 (5 at 600) after stage 6, before stage 7
         assert unit.afc.move_e_pos.calls == [
             ((10.0, 300.0 / 60, "CFS prime 1"), {"wait_tool": True}),
             ((5.0, 600.0 / 60, "CFS prime 2"), {"wait_tool": True}),
@@ -3542,7 +3576,7 @@ class TestAfcCFSLoadAttempt:
         ] + [
             ("box_state", {"lane": "lane1", "slot": "A", "point": point, "status": "OK",
                            "toolhead_sensor": True})
-            for point in ("toolhead", "prime1", "stage6", "prime2", "stage7")
+            for point in ("stage6", "prime1", "prime2", "stage7")
         ] + [
             ("handoff", {"lane": "lane1", "slot": "A", "attempt": 1, "stage6": "OK",
                          "stage7": "OK", "stage7_arg": 3, "toolhead_sensor": True}),
@@ -3551,6 +3585,14 @@ class TestAfcCFSLoadAttempt:
         ]
         assert msgs(unit) == [("debug", "CFS lane1: stage 5 toolhead sensor triggered after 4 "
                                         "polls")]
+
+    def test_stage6_goes_out_before_the_extruder_moves(self):
+        unit, lane = self._unit()
+        unit.trace.enabled = False
+        sent_at_prime = []
+        unit.afc.move_e_pos = lambda *args, **kwargs: sent_at_prime.append(unit.box.keys()[-1])
+        unit._load_attempt(lane, 0)
+        assert sent_at_prime == [(1, P.EXTRUDE_PROCESS, b"\x01\x06\x00")] * 2
 
     def test_latched_error_before_load_logged(self):
         unit, lane = self._unit()
