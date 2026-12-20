@@ -2,7 +2,7 @@
 # instead of unloading an empty slot (the box refuses that with 0x16). A spool put
 # back in slot A is loaded once the toolhead sensor runs out, and the print resumes.
 DICTIONARY stm32h723.dict
-CONFIG afc_cfs.cfg
+CONFIG afc_cfs_runout_refill.cfg
 
 PREP
 REACTOR_PAUSE DELAY=1

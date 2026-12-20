@@ -2,7 +2,7 @@
 # follow the toolhead sensor within a few tens of ms, before the box's wheel stalls
 # against the extruder (EXTRUDE_ERR8 after 500 ms).
 DICTIONARY stm32h723.dict
-CONFIG afc_cfs.cfg
+CONFIG afc_cfs_load_unload.cfg
 
 PREP
 REACTOR_PAUSE DELAY=1
