@@ -2105,6 +2105,13 @@ class TestAfcCFSConnect:
         assert not unit.bus.discover.called
         assert unit.seen_uid is None                       # short reply: no uid
 
+    def test_resets_the_box_mode_once_it_answers(self):
+        unit = self._unit()
+        unit.connect()
+        assert unit.box.keys() == [(1, P.CMD_ONLINE_CHECK, b""), (1, P.GET_VERSION_SN, b""),
+                                   (1, P.SET_BOX_MODE, b"\x00\x01")]
+        assert unit.trace.events[-1] == ("box_mode_reset", {"print_lane": None})
+
     def test_records_the_uid_seen(self):
         unit = self._unit()
         unit.box.reply(P.CMD_ONLINE_CHECK, online_check(UID_A))
@@ -2273,6 +2280,14 @@ class TestAfcCFSRequest:
         (req,) = unit.box.sent
         assert req.kwargs == {"status": P.REQ_STATUS_NORMAL,
                               "timeout": 0.8, "retries": 1, "motor": False, "quiet": False}
+
+    def test_records_when_it_was_sent(self):
+        unit, _ = unit_with()
+        unit.online = True
+        unit.reactor.now = 1234.5
+        unit.box.default_ok = False
+        unit.request(P.GET_BOX_STATE)
+        assert unit._last_request == 1234.5
 
     def test_passes_options(self):
         unit, _ = unit_with()
@@ -2584,6 +2599,49 @@ class TestAfcCFSClearLatchedError:
         assert unit.box.keys() == [(1, P.SET_BOX_MODE, b"\x00\x01")]
 
 
+class TestAfcCFSLoadedLane:
+    def test_nothing_loaded(self):
+        unit, _ = unit_with(lanes=(1, 2))
+        assert unit.loaded_lane() is None
+
+    def test_lane_in_the_toolhead(self):
+        unit, (_, lane2) = unit_with(lanes=(1, 2))
+        lane2.tool_loaded = True
+        lane2.extruder_obj.lane_loaded = "lane2"
+        assert unit.loaded_lane() is lane2
+
+    def test_extruder_holds_another_lane(self):
+        unit, (lane,) = unit_with()
+        lane.tool_loaded = True
+        lane.extruder_obj.lane_loaded = "lane7"
+        assert unit.loaded_lane() is None
+
+    def test_lane_without_an_extruder(self):
+        unit, (lane,) = unit_with()
+        lane.tool_loaded = True
+        lane.extruder_obj = None
+        assert unit.loaded_lane() is None
+
+
+class TestAfcCFSResetBoxMode:
+    def test_nothing_loaded_goes_idle(self):
+        unit, _ = unit_with()
+        unit.online = True
+        unit.reset_box_mode()
+        assert unit.box.keys() == [(1, P.SET_BOX_MODE, b"\x00\x01")]
+        assert unit.trace.events == [("box_mode_reset", {"print_lane": None})]
+
+    def test_loaded_slot_goes_back_to_print_mode(self):
+        unit, (_, lane3) = unit_with(lanes=(1, 3))
+        unit.online = True
+        lane3.tool_loaded = True
+        lane3.extruder_obj.lane_loaded = "lane3"
+        unit.reset_box_mode()
+        assert unit.box.keys() == [(1, P.SET_BOX_MODE, b"\x00\x01"),
+                                   (1, P.SET_BOX_MODE, b"\x04\x00")]
+        assert unit.trace.events == [("box_mode_reset", {"print_lane": "lane3"})]
+
+
 # Operations
 
 class TestAfcCFSOperationInit:
@@ -2671,6 +2729,28 @@ class TestAfcCFSPoll:
     def test_skipped_while_a_box_runs_a_sequence(self):
         unit, _ = self._unit()
         unit._operation_depth = 1
+        unit._last_request = 480.0                          # 20 s ago: no keepalive due
+        assert unit._poll(500.0) == 501.0
+        assert unit.box.sent == []
+
+    def test_keepalive_during_another_boxs_sequence(self):
+        printer = make_printer()
+        a, _ = unit_with(name="CFS_1", printer=printer, values={"box_uid": UID_A.hex()})
+        b, _ = unit_with(name="CFS_2", printer=printer, lanes=(),
+                         values={"box_addr": 2, "box_uid": UID_B.hex()})
+        a.transport.request = a.box.request                 # the chain's one transport
+        b._operation_depth = 1
+        a.online = True
+        a._last_request = 470.0                             # 30 s ago
+        assert a._poll(500.0) == 501.0
+        assert a.box.keys() == [(1, P.CMD_ONLINE_CHECK, b"")]
+        assert a._last_request == a.reactor.monotonic()
+
+    def test_no_keepalive_for_an_offline_box(self):
+        unit, _ = self._unit()
+        unit._operation_depth = 1
+        unit.online = False
+        unit._last_request = 400.0
         assert unit._poll(500.0) == 501.0
         assert unit.box.sent == []
 
@@ -2729,6 +2809,21 @@ class TestAfcCFSPoll:
         unit.transport.request = spy
         unit._poll(500.0)
         assert set(seen) == {False}
+
+    def test_box_state_goes_to_the_error_check(self):
+        unit, _ = self._unit()
+        unit._clear_error_outside_print = Recorder()
+        unit.box._queues[P.GET_BOX_STATE] = [frame(P.GET_BOX_STATE, bytes.fromhex("1b2b0004"),
+                                                   status=0x13)]
+        unit._poll(500.0)
+        assert unit._clear_error_outside_print.calls == [((0x13,), {})]
+
+    def test_no_error_check_when_a_sequence_starts_after_the_heartbeat(self):
+        unit, _ = self._unit()
+        unit._clear_error_outside_print = Recorder()
+        unit.heartbeat = lambda: setattr(unit, "_operation_depth", 1)
+        unit._poll(500.0)
+        assert not unit._clear_error_outside_print.called
 
     def test_heartbeat_not_due(self):
         unit, _ = self._unit()
@@ -2809,6 +2904,49 @@ class TestAfcCFSPoll:
         unit.connect = Recorder()
         unit._poll(500.0)
         assert not unit.connect.called
+
+
+class TestAfcCFSClearErrorOutsidePrint:
+    def _unit(self):
+        unit, lanes = unit_with(lanes=(1, 2))
+        unit.online = True
+        unit.reset_box_mode = Recorder()
+        return unit, lanes
+
+    @pytest.mark.parametrize("status", [None, P.ST_OK, P.ST_UPDATE_STATE])
+    def test_no_error(self, status):
+        unit, _ = self._unit()
+        unit._clear_error_outside_print(status)
+        assert not unit.reset_box_mode.called
+        assert msgs(unit) == []
+
+    def test_left_alone_during_a_print(self):
+        unit, _ = self._unit()
+        unit.afc.function.in_print.return_value = True
+        unit._clear_error_outside_print(P.ST_EXTRUDE_ERR8)
+        assert not unit.reset_box_mode.called
+
+    def test_error_after_the_print_is_cleared(self):
+        unit, _ = self._unit()
+        unit._clear_error_outside_print(0x16)
+        assert unit.reset_box_mode.call_count == 1
+        assert msgs(unit) == [("debug", "CFS CFS_1: box reports 0x16 outside a print, "
+                                        "resetting its mode")]
+
+    def test_runout_on_the_loaded_slot_is_left_alone(self):
+        unit, (lane, _) = self._unit()
+        lane.tool_loaded = True
+        lane.extruder_obj.lane_loaded = "lane1"
+        unit._clear_error_outside_print(P.ST_RUNOUT)
+        assert not unit.reset_box_mode.called
+        assert msgs(unit) == []
+
+    def test_runout_with_nothing_loaded_is_cleared(self):
+        unit, _ = self._unit()
+        unit._clear_error_outside_print(P.ST_RUNOUT)
+        assert unit.reset_box_mode.call_count == 1
+        assert msgs(unit) == [("debug", "CFS CFS_1: box reports RUNOUT outside a print, "
+                                        "resetting its mode")]
 
 
 class TestAfcCFSMirrorPresence:
@@ -4602,12 +4740,24 @@ class TestAfcCFSTagReadBlocker:
     def test_other_slot_past_the_merge(self):
         unit, (lane, _) = self._unit()
         unit.connected_mask = 0b0010
-        assert unit.tag_read_blocker(lane) == "another slot of this box is loaded"
+        assert unit.tag_read_blocker(lane) == "another slot on this chain is loaded"
 
     def test_other_lane_in_the_toolhead(self):
         unit, (lane, other) = self._unit()
         other.tool_loaded = True
-        assert unit.tag_read_blocker(lane) == "another slot of this box is loaded"
+        assert unit.tag_read_blocker(lane) == "another slot on this chain is loaded"
+
+    def test_lane_loaded_on_another_box_of_the_chain(self):
+        printer = make_printer()
+        unit, (lane,) = rfid_unit(printer=printer, values={"box_uid": UID_A.hex()})
+        unit.material_mask = 0b0001
+        unit.connected_mask = 0
+        other = make_unit("CFS_2", printer=printer, values={"box_addr": 2,
+                                                           "box_uid": UID_B.hex()})
+        other_lane = make_lane(other, 1, name="lane5")
+        connect(other)
+        other_lane.tool_loaded = True
+        assert unit.tag_read_blocker(lane) == "another slot on this chain is loaded"
 
     def test_empty_slot(self):
         unit, (lane, _) = self._unit()

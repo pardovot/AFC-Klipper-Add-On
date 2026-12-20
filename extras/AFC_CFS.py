@@ -158,6 +158,7 @@ ST_RETRUDE_DONE = 0x12  # treated as "retrude finished" by the stock firmware's 
 ST_RETRUDE_ERR2 = 0x13
 ST_RETRUDE_ERR7 = 0x1A
 ST_UPDATE_STATE = 0x30  # informational, not an error
+ST_RUNOUT = 0x50        # GET_BOX_STATE in print mode: the active slot's inlet is empty
 
 STATUS_NAMES = {
     ST_OK: "OK",
@@ -172,6 +173,7 @@ STATUS_NAMES = {
     ST_RETRUDE_ERR2: "RETRUDE_ERR2",
     ST_RETRUDE_ERR7: "RETRUDE_ERR7",
     ST_UPDATE_STATE: "UPDATE_STATE",
+    ST_RUNOUT: "RUNOUT",
 }
 
 # SET_BOX_MODE mode byte
@@ -208,7 +210,7 @@ class TagReadBlocker(str, Enum):
     OFFLINE       = "box offline"
     BUSY          = "box busy"
     LOADED        = "lane is loaded"
-    OTHER_LOADED  = "another slot of this box is loaded"
+    OTHER_LOADED  = "another slot on this chain is loaded"
     EMPTY         = "slot is empty"
 
 
@@ -216,6 +218,11 @@ class TagReadBlocker(str, Enum):
 BLOCKS_FOR_GOOD = (TagReadBlocker.EMPTY, TagReadBlocker.LOADED)
 
 DISCOVERY_ROUNDS = 8   # two per possible box: room to resend an address whose ack was lost
+
+# A box shows a red chase once 60 s pass without a frame for it, and one left in print or error
+# mode keeps it until SET_BOX_MODE idle. A box waiting on another box's sequence gets a heartbeat
+# this often.
+KEEPALIVE_INTERVAL = 30.0
 
 # Slot bits, physical left-to-right. AFC lane index 1..4 maps to A..D.
 SLOT_BITS = (0x01, 0x02, 0x04, 0x08)
@@ -1446,6 +1453,7 @@ class afcCFS(afcUnit):
         self._consecutive_failures = 0
         self._last_reconnect_attempt = 0.0
         self._last_heartbeat = 0.0
+        self._last_request = 0.0
         self._boot_wait_done = False
         self._operation_depth = 0
         self._quiet_requests = False
@@ -1602,7 +1610,10 @@ class afcCFS(afcUnit):
         Open the chain's port and make sure this unit's box answers at
         box_addr. A box keeps its address while powered and then ignores
         broadcast discovery, so probe the address first; after a power cycle
-        the boxes are unaddressed and get (re)addressed by discovery.
+        the boxes are unaddressed and get (re)addressed by discovery. A box
+        that answers gets its mode reset, like stock does on connect.
+
+        :return bool: True if the box answers
         """
         if not self.transport.open():
             self._set_offline(self.transport.last_error)
@@ -1636,7 +1647,9 @@ class afcCFS(afcUnit):
                 self._set_offline(msg)
                 return False
         self._wrong_uid_reported = None
-        return self._set_online()
+        self._set_online()
+        self.reset_box_mode()
+        return True
 
     def _probe(self) -> Optional[Frame]:
         """
@@ -1703,6 +1716,7 @@ class afcCFS(afcUnit):
         :param status: request status byte
         :return Optional[Frame]: the reply, or None
         """
+        self._last_request = self.reactor.monotonic()
         reply = self.transport.request(self.box_addr, fn, data, status=status,
                                        timeout=timeout or self.request_timeout,
                                        retries=retries, motor=motor,
@@ -1886,6 +1900,30 @@ class afcCFS(afcUnit):
         """
         self.set_box_mode(P.MODE_IDLE)
 
+    def loaded_lane(self) -> Optional[AFCLane]:
+        """
+        This box's lane that AFC has loaded in the toolhead.
+
+        :return Optional[AFCLane]: the lane, or None
+        """
+        for lane in self.lanes.values():
+            if (lane.tool_loaded
+                and lane.extruder_obj is not None
+                and lane.extruder_obj.lane_loaded == lane.name):
+                return lane
+        return None
+
+    def reset_box_mode(self) -> None:
+        """
+        SET_BOX_MODE idle, then print mode again for a slot loaded in the toolhead. A box
+        left in print or error mode keeps a latched error and its red LEDs until it gets idle.
+        """
+        self.set_box_mode(P.MODE_IDLE)
+        lane = self.loaded_lane()
+        if lane is not None:
+            self.set_box_mode(P.MODE_PRINT, P.slot_bit(lane.index))
+        self.trace.event("box_mode_reset", print_lane=lane.name if lane is not None else None)
+
     class _Operation:
         def __init__(self, unit: "afcCFS") -> None:
             """
@@ -1947,14 +1985,19 @@ class afcCFS(afcUnit):
 
     def _poll(self, eventtime: float) -> float:
         """
-        Background poll: heartbeat with box state, presence, connection and buffer state. Skipped
-        while any box on the chain runs a sequence.
+        Background poll: heartbeat with box state, presence, connection and buffer state. While
+        any box on the chain runs a sequence only a keepalive heartbeat goes out.
 
         :param eventtime: reactor time
         :return float: next wake time
         """
-        if (self.bus.operation_active
-            or self.transport.busy):
+        if self.transport.busy:
+            return eventtime + self.poll_interval
+        if self.bus.operation_active:
+            # Another box's sequence can outlast the 60 s after which this box goes red
+            if (self.online
+                and eventtime - self._last_request >= KEEPALIVE_INTERVAL):
+                self.heartbeat()
             return eventtime + self.poll_interval
 
         if not self.online:
@@ -1979,7 +2022,7 @@ class afcCFS(afcUnit):
                 self._last_heartbeat = eventtime
                 self.heartbeat()
                 if not self.bus.operation_active:
-                    self.read_box_status()
+                    self._clear_error_outside_print(self.read_box_status())
             if not self.bus.operation_active:
                 mask = self.read_material_mask()
                 if mask is not None:
@@ -1997,6 +2040,24 @@ class afcCFS(afcUnit):
             self._quiet_requests = False
         self._trace_print_state()
         return self.reactor.monotonic() + self.poll_interval
+
+    def _clear_error_outside_print(self, status: Optional[int]) -> None:
+        """
+        Reset the mode of a box that reports an error while no print runs, so a failure left
+        from the last print doesn't keep its LEDs red. A runout on the slot loaded in the
+        toolhead is left alone: it comes back until that slot is refilled or unloaded.
+
+        :param status: GET_BOX_STATE status, or None
+        """
+        if (status in (None, P.ST_OK, P.ST_UPDATE_STATE)
+            or self.afc.function.in_print()):
+            return
+        if (status == P.ST_RUNOUT
+            and self.loaded_lane() is not None):
+            return
+        self.logger.debug(f"CFS {self.name}: box reports {P.status_name(status)} outside a "
+                          f"print, resetting its mode")
+        self.reset_box_mode()
 
     def _mirror_presence(self, mask: int, *, gcmd: AFCGcmd) -> None:
         """
@@ -2976,9 +3037,12 @@ class afcCFS(afcUnit):
                 and self.connected_mask & P.slot_bit(lane.index))):
             return TagReadBlocker.LOADED
         # Untested: turning one slot while another of this box is loaded
-        # (that slot is in print mode). Wait until the box is unloaded.
+        # (that slot is in print mode). Wait until the box is unloaded. A read
+        # can hold the line past the 60 s after which a box in print mode on
+        # the same chain stays red until it is set idle, so wait for the whole chain.
         if (self.connected_mask
-            or any(other.tool_loaded for other in self.lanes.values())):
+            or any(other.tool_loaded for unit in self.bus.units
+                   for other in unit.lanes.values())):
             return TagReadBlocker.OTHER_LOADED
         if (self.material_mask is not None
             and not self.material_mask & P.slot_bit(lane.index)):
