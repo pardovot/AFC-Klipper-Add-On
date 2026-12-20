@@ -1,0 +1,32 @@
+# Slot A runs out during a print: AFC keeps printing the filament in the tube
+# instead of unloading an empty slot (the box refuses that with 0x16). A spool put
+# back in slot A is loaded once the toolhead sensor runs out, and the print resumes.
+DICTIONARY stm32h723.dict
+CONFIG afc_cfs.cfg
+
+PREP
+REACTOR_PAUSE DELAY=1
+G28
+SET_ATTR OBJECT=extruder ATTR=heater.min_extrude_temp VALUE=-50.0
+SET_ATTR OBJECT="AFC_lane lane1" ATTR=extruder_temp VALUE=1.0
+
+TOOL_LOAD LANE=lane1
+SET_ATTR OBJECT=print_stats ATTR=state VALUE="'printing'"
+
+CFS_SIM SLOTS=2
+REACTOR_PAUSE DELAY=1
+ASSERT TEST="{ not printer['pause_resume'].is_paused }"
+ASSERT TEST="{ printer['AFC_extruder extruder'].lane_loaded == 'lane1' }"
+
+CFS_SIM SLOTS=3
+REACTOR_PAUSE DELAY=0.6
+CFS_SIM CLEAR_FRAMES=1
+CFS_SIM TOOLHEAD=0 RUNOUT=1
+REACTOR_PAUSE DELAY=3
+ASSERT TEST="{ not printer['pause_resume'].is_paused }"
+ASSERT TEST="{ not printer['AFC'].error_state }"
+ASSERT TEST="{ printer['AFC_extruder extruder'].lane_loaded == 'lane1' }"
+ASSERT TEST="{ '10:010600' in printer['cfs_box_sim'].frames }"
+ASSERT TEST="{ '11:0100' not in printer['cfs_box_sim'].frames and '11:0101' not in printer['cfs_box_sim'].frames }"
+EXPECT_LOG slot A ran out, printing the filament left in the tube
+EXPECT_LOG filament from slot A used up, loading lane1

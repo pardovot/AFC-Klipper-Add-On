@@ -1,0 +1,30 @@
+# An unload of a lane whose slot is empty never asks the box to reel back. With
+# filament still at the toolhead sensor the lane stays loaded without an error or a
+# pause, and once only a stub is left the unload just marks it unloaded.
+DICTIONARY stm32h723.dict
+CONFIG afc_cfs.cfg
+
+PREP
+REACTOR_PAUSE DELAY=1
+G28
+SET_ATTR OBJECT=extruder ATTR=heater.min_extrude_temp VALUE=-50.0
+SET_ATTR OBJECT="AFC_lane lane1" ATTR=extruder_temp VALUE=1.0
+
+TOOL_LOAD LANE=lane1
+CFS_SIM SLOTS=2
+REACTOR_PAUSE DELAY=1
+CFS_SIM CLEAR_FRAMES=1
+
+TOOL_UNLOAD LANE=lane1
+ASSERT TEST="{ printer['AFC_extruder extruder'].lane_loaded == 'lane1' }"
+ASSERT TEST="{ not printer['pause_resume'].is_paused }"
+ASSERT TEST="{ not printer['AFC'].error_state }"
+ASSERT TEST="{ '11:0100' not in printer['cfs_box_sim'].frames }"
+
+CFS_SIM TOOLHEAD=0
+REACTOR_PAUSE DELAY=0.3
+TOOL_UNLOAD LANE=lane1
+ASSERT TEST="{ printer['AFC_extruder extruder'].lane_loaded == none }"
+ASSERT TEST="{ '11:0100' not in printer['cfs_box_sim'].frames }"
+ASSERT TEST="{ not printer['AFC'].error_state }"
+EXPECT_LOG slot A is empty, so the filament left in the tube stays loaded

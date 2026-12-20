@@ -1,0 +1,26 @@
+# A stuck spool (0x52) during a print pauses it. AFC_RESUME sets the box idle and
+# back to print mode so it refills the buffer again, then resumes.
+DICTIONARY stm32h723.dict
+CONFIG afc_cfs.cfg
+
+PREP
+REACTOR_PAUSE DELAY=1
+G28
+SET_ATTR OBJECT=extruder ATTR=heater.min_extrude_temp VALUE=-50.0
+SET_ATTR OBJECT="AFC_lane lane1" ATTR=extruder_temp VALUE=1.0
+
+TOOL_LOAD LANE=lane1
+SET_ATTR OBJECT=print_stats ATTR=state VALUE="'printing'"
+
+CFS_SIM ENWIND=1
+REACTOR_PAUSE DELAY=1.5
+ASSERT TEST="{ printer['pause_resume'].is_paused }"
+ASSERT TEST="{ printer['cfs_box_sim'].mode == 'error' }"
+
+CFS_SIM CLEAR_FRAMES=1
+AFC_RESUME
+ASSERT TEST="{ not printer['pause_resume'].is_paused }"
+ASSERT TEST="{ not printer['AFC'].error_state }"
+ASSERT TEST="{ printer['cfs_box_sim'].mode == 'print' and printer['cfs_box_sim'].print_slot == 1 }"
+ASSERT TEST="{ '04:0001' in printer['cfs_box_sim'].frames and '04:0100' in printer['cfs_box_sim'].frames }"
+EXPECT_LOG box reset after the stuck spool

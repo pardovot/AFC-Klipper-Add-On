@@ -1,0 +1,24 @@
+# Load and unload a CFS lane through AFC against the simulated box. Stage 6 has to
+# follow the toolhead sensor within a few tens of ms, before the box's wheel stalls
+# against the extruder (EXTRUDE_ERR8 after 500 ms).
+DICTIONARY stm32h723.dict
+CONFIG afc_cfs.cfg
+
+PREP
+REACTOR_PAUSE DELAY=1
+G28
+SET_ATTR OBJECT=extruder ATTR=heater.min_extrude_temp VALUE=-50.0
+SET_ATTR OBJECT="AFC_lane lane1" ATTR=extruder_temp VALUE=1.0
+
+TOOL_LOAD LANE=lane1
+ASSERT TEST="{ printer['AFC_extruder extruder'].lane_loaded == 'lane1' }"
+ASSERT TEST="{ printer['cfs_box_sim'].mode == 'print' and printer['cfs_box_sim'].print_slot == 1 }"
+ASSERT TEST="{ '10:010600' in printer['cfs_box_sim'].frames }"
+ASSERT TEST="{ 0 <= printer['cfs_box_sim'].stage6_after_sensor_ms < 40 }"
+ASSERT TEST="{ not printer['AFC'].error_state }"
+
+TOOL_UNLOAD LANE=lane1
+ASSERT TEST="{ printer['AFC_extruder extruder'].lane_loaded == none }"
+ASSERT TEST="{ '11:0101' in printer['cfs_box_sim'].frames }"
+ASSERT TEST="{ printer['cfs_box_sim'].mode == 'idle' }"
+ASSERT TEST="{ not printer['AFC'].error_state }"
