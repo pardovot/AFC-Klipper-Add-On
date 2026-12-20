@@ -13,7 +13,9 @@ SET_ATTR OBJECT="AFC_lane lane1" ATTR=extruder_temp VALUE=1.0
 TOOL_LOAD LANE=lane1
 SET_ATTR OBJECT=print_stats ATTR=state VALUE="'printing'"
 
-CFS_SIM SLOTS=2
+# The tail leaves the slot inlet, and soon after the hub path, long before it
+# reaches the toolhead sensor.
+CFS_SIM SLOTS=2 CONNECTED=0
 REACTOR_PAUSE DELAY=1
 ASSERT TEST="{ not printer['pause_resume'].is_paused }"
 ASSERT TEST="{ printer['AFC_extruder extruder'].lane_loaded == 'lane1' }"
