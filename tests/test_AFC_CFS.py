@@ -3468,8 +3468,10 @@ class TestAfcCFSStartTail:
     def test_without_a_runout_lane(self):
         unit, (lane,) = unit_with()
         unit._start_tail(lane)
-        assert msgs(unit)[0][1].endswith("otherwise AFC will pause when the toolhead sensor "
-                                         "runs out")
+        assert msgs(unit) == [("info", "CFS lane1: slot A ran out, printing the filament left "
+                                       "in the tube. Put a spool back in slot A to carry on with "
+                                       "it, otherwise AFC will pause when the toolhead sensor "
+                                       "runs out")]
 
 
 class TestAfcCFSHandleToolheadRunout:
