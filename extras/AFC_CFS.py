@@ -1458,6 +1458,7 @@ class afcCFS(afcUnit):
         self.buffer_state: Optional[int] = None
         self.box_status: Optional[int] = None
         self.box_mode: Optional[int] = None      # GET_BOX_STATE data[3], see BOX_STATE_PRINT_LOCKED
+        self._print_mode_note: Optional[str] = None  # last _keep_print_mode decision logged
         self.temperature: Optional[int] = None
         self.humidity: Optional[int] = None
         self._consecutive_failures = 0
@@ -2094,15 +2095,35 @@ class afcCFS(afcUnit):
         if (lane is None
             or self.box_mode is None
             or self.box_mode == P.BOX_STATE_PRINT_LOCKED):
-            return
-        if (self._tail_rearmed
-            and self._tail_lane == lane.name):
+            self._print_mode_note = None
             return
         bit = P.slot_bit(lane.index)
+        if (self._tail_rearmed
+            and self._tail_lane == lane.name):
+            self._note_print_mode(lane, "left idle for the runout refill")
+            return
         if (not (self.material_mask or 0) & bit
             and not (self.connected_mask or 0) & bit):
+            self._note_print_mode(lane, "left idle, its filament has left the box")
             return
+        self._note_print_mode(lane, "setting print mode again")
         self.ensure_print_mode(lane)
+
+    def _note_print_mode(self, lane: AFCLane, decision: str) -> None:
+        """
+        Log what _keep_print_mode decided about an idle box with a lane loaded, once per
+        decision rather than on every poll.
+
+        :param lane: the lane loaded in the toolhead
+        :param decision: what is done about it
+        """
+        if decision == self._print_mode_note:
+            return
+        self._print_mode_note = decision
+        self._lane_trace(lane, "box_idle_with_lane_loaded", decision=decision,
+                         box_mode=self.box_mode)
+        self.logger.info(f"CFS {self.name}: box is idle while {lane.name} is loaded in the "
+                         f"toolhead, {decision}")
 
     def _check_enwind(self, status: Optional[int], *, gcmd: AFCGcmd) -> None:
         """

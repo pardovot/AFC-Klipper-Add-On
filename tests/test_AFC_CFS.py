@@ -2980,6 +2980,12 @@ class TestAfcCFSKeepPrintMode:
         unit, (lane, _) = self._unit()
         unit._keep_print_mode()
         assert unit.ensure_print_mode.calls == [((lane,), {})]
+        assert unit.trace.events == [("box_idle_with_lane_loaded",
+                                      {"lane": "lane1", "slot": "A",
+                                       "decision": "setting print mode again",
+                                       "box_mode": 0})]
+        assert msgs(unit) == [("info", "CFS CFS_1: box is idle while lane1 is loaded in the "
+                                       "toolhead, setting print mode again")]
 
     def test_idle_with_a_tail_in_the_hub_path(self):
         unit, (lane, _) = self._unit(material=0b0000, connected=0b0001)
@@ -2990,6 +2996,8 @@ class TestAfcCFSKeepPrintMode:
         unit, _ = self._unit(material=0b0000, connected=0b0000)
         unit._keep_print_mode()
         assert not unit.ensure_print_mode.called
+        assert msgs(unit) == [("info", "CFS CFS_1: box is idle while lane1 is loaded in the "
+                                       "toolhead, left idle, its filament has left the box")]
 
     def test_sensors_not_read_yet(self):
         unit, _ = self._unit(material=None, connected=None)
@@ -3001,6 +3009,35 @@ class TestAfcCFSKeepPrintMode:
         unit._tail_lane, unit._tail_rearmed = "lane1", True
         unit._keep_print_mode()
         assert not unit.ensure_print_mode.called
+        assert msgs(unit) == [("info", "CFS CFS_1: box is idle while lane1 is loaded in the "
+                                       "toolhead, left idle for the runout refill")]
+
+    def test_same_decision_logged_once(self):
+        unit, _ = self._unit(material=0b0000, connected=0b0000)
+        unit._keep_print_mode()
+        unit._keep_print_mode()
+        assert len(msgs(unit)) == 1
+        assert len(unit.trace.events) == 1
+
+    def test_logged_again_after_print_mode_came_back(self):
+        unit, _ = self._unit(material=0b0000, connected=0b0000)
+        unit._keep_print_mode()
+        unit.box_mode = P.BOX_STATE_PRINT_LOCKED
+        unit._keep_print_mode()
+        unit.box_mode = 0x00
+        unit._keep_print_mode()
+        assert len(msgs(unit)) == 2
+
+    def test_changed_decision_is_logged(self):
+        unit, _ = self._unit(material=0b0000, connected=0b0001)
+        unit._keep_print_mode()
+        unit.connected_mask = 0b0000
+        unit._keep_print_mode()
+        assert [m for _, m in msgs(unit)] == [
+            "CFS CFS_1: box is idle while lane1 is loaded in the toolhead, setting print mode "
+            "again",
+            "CFS CFS_1: box is idle while lane1 is loaded in the toolhead, left idle, its "
+            "filament has left the box"]
 
     def test_rearm_of_another_lane(self):
         unit, (lane, _) = self._unit()
