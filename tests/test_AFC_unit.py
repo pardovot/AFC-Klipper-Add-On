@@ -322,6 +322,15 @@ class TestOnFilamentRemove:
         unit.printer.send_event.assert_not_called()
 
 
+class TestHandleTailEnd:
+    def test_leaves_the_runout_to_afc(self):
+        unit = _make_unit()
+        lane = MagicMock()
+
+        assert unit.handle_tail_end(lane, gcmd="callback") is False
+        assert lane.method_calls == []
+
+
 class TestFinishUnload:
     def test_returns_none_and_has_no_side_effects(self):
         unit = _make_unit()

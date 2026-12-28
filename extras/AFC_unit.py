@@ -1083,6 +1083,17 @@ class afcUnit:
         """
         return
 
+    def handle_tail_end(self, lane: AFCLane, gcmd: AFCGcmd) -> bool:
+        """
+        Called when the tail of an empty spool is used up during a print, before AFC changes to
+        the runout lane or pauses. Units override it to refill the lane themselves.
+
+        :param lane: lane loaded in the toolhead
+        :param gcmd: command context this runout was triggered through
+        :return bool: True if the unit handled it, False to leave it to AFC
+        """
+        return False
+
     def move_to_hub(self, lane: AFCLane, dist: float,
                     dir: MoveDirection, use_homing: bool=True,
                     speed_mode: SpeedMode=SpeedMode.HUB,

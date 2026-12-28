@@ -1442,7 +1442,7 @@ class AFCLane:
             or self.afc.current != self.name):
             self.reactor.update_timer(self.cb_tail_size,
                                       self.reactor.monotonic() + self.TAIL_POLL_DELAY)
-        else:
+        elif not self.unit_obj.handle_tail_end(self, gcmd=gcmd):
             self._perform_runout(gcmd=gcmd)
 
     def _handle_auto_spool_switch(self):
@@ -2238,6 +2238,12 @@ class AFCLane:
         if (not (self._is_normal_printing_state()
                 and self.afc.function.is_printing()
                 and self.extruder_obj.on_shuttle())):
+            return
+
+        # Asked before the jam check: a spool put back in while the tail printed is seen upstream
+        if (self.tail_pending
+            and self.tail_sensor_usable()
+            and self.unit_obj.handle_tail_end(self, gcmd=gcmd)):
             return
 
         # Check upstream sensors: prep, load, hub

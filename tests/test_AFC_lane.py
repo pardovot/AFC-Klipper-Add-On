@@ -231,6 +231,7 @@ def _make_afc_lane(fullname="AFC_stepper lane1"):
     lane.runout_lane = None
     lane.tail_pending = False
     lane.skip_unload = False
+    lane.unit_obj.handle_tail_end.return_value = False
     lane.map = ["T0"]
     lane._map = ["T0"]
     lane.current_map = "T0"
@@ -3846,6 +3847,28 @@ class TestHandleToolheadRunout:
         lane.tail_pending = tail_pending
         return lane
 
+    @pytest.mark.parametrize("upstream", [False, True])
+    def test_unit_handles_the_end_of_a_tail(self, upstream):
+        lane = self._make_lane_for_toolhead_runout(prep=upstream, load=upstream, hub=upstream,
+                                                   runout="lane2", tail_pending=True)
+        lane.unit_obj.handle_tail_end.return_value = True
+        lane.handle_toolhead_runout("callback", sensor="tool_start")
+        lane.unit_obj.handle_tail_end.assert_called_once_with(lane, gcmd="callback")
+        lane.afc.error.AFC_error.assert_not_called()
+        lane._perform_infinite_runout.assert_not_called()
+        lane._perform_pause_runout.assert_not_called()
+
+    def test_unit_not_asked_without_a_tail(self):
+        lane = self._make_lane_for_toolhead_runout(prep=False, runout="lane2")
+        lane.handle_toolhead_runout("callback", sensor="tool_start")
+        lane.unit_obj.handle_tail_end.assert_not_called()
+
+    def test_unit_not_asked_with_the_sensor_disabled(self):
+        lane = self._make_lane_for_toolhead_runout(prep=False, runout="lane2", tail_pending=True)
+        lane.extruder_obj.fila_tool_start.runout_helper.sensor_enabled = False
+        lane.handle_toolhead_runout("callback", sensor="tool_start")
+        lane.unit_obj.handle_tail_end.assert_not_called()
+
     def test_not_normal_printing_state(self):
         lane = self._make_lane_for_toolhead_runout(normal_printing_state=False)
         lane.handle_toolhead_runout("callback", sensor="tool_start")
@@ -4888,6 +4911,13 @@ class TestEndTail:
         lane._end_tail(gcmd="callback")
         lane._perform_runout.assert_called_once_with(gcmd="callback")
         lane.reactor.update_timer.assert_not_called()
+
+    def test_unit_handles_the_end_of_the_tail(self):
+        lane = self._make()
+        lane.unit_obj.handle_tail_end.return_value = True
+        lane._end_tail(gcmd="callback")
+        lane.unit_obj.handle_tail_end.assert_called_once_with(lane, gcmd="callback")
+        lane._perform_runout.assert_not_called()
 
     def test_does_nothing_when_the_tail_was_cleared(self):
         lane = self._make(pending=False)

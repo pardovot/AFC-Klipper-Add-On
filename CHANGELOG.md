@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [12-28-2026]
+### Added
+- CFS: a spool put back in the empty slot while its tail is printed is loaded once the tail is used up, instead of changing to the runout lane. The box is set to draw it in once the tail has left it.
+
+### Fixed
+- CFS: putting a spool back in the empty slot while its tail was printed made the print pause at the end of the tail, even with a runout lane set.
+- CFS: tail length unknown on the stock template, so a tool change during the tail paused the print. The template now sets `finish_tail_on_runout` and `tail_size`.
+
 ## [12-26-2026]
 ### Fixed
 - Issue when user manually paused then did a lane change with T(n) command and then AFC would restore pos. Added check to make sure printer is not paused before trying to restore position during a lane change.
