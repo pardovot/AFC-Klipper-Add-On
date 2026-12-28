@@ -344,6 +344,11 @@ class TestHandleTailEnd:
         assert lane.method_calls == []
 
 
+class TestKeepsTailLoaded:
+    def test_afc_purges_the_tail(self):
+        assert _make_unit().keeps_tail_loaded(MagicMock()) is False
+
+
 class TestFinishUnload:
     def test_returns_none_and_has_no_side_effects(self):
         unit = _make_unit()

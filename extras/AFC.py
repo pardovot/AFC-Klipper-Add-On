@@ -2481,7 +2481,8 @@ class afc:
 
         skip_unload = cur_lane.skip_unload
         if (cur_lane.tail_pending
-            and not skip_unload):
+            and not skip_unload
+            and not cur_lane.unit_obj.keeps_tail_loaded(cur_lane)):
             # A change came while the tail was still in the path, which the unit can't retract
             if not cur_lane.purge_tail(gcmd=gcmd):
                 return False

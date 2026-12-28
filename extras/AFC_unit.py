@@ -1103,6 +1103,16 @@ class afcUnit:
         """
         return False
 
+    def keeps_tail_loaded(self, lane: AFCLane) -> bool:
+        """
+        Whether an unload that comes while the tail of an empty spool is still in the path goes
+        to the unit, which leaves the tail loaded, instead of AFC purging the tail.
+
+        :param lane: lane being unloaded
+        :return bool: False by default, AFC purges the tail
+        """
+        return False
+
     def move_to_hub(self, lane: AFCLane, dist: float,
                     dir: MoveDirection, use_homing: bool=True,
                     speed_mode: SpeedMode=SpeedMode.HUB,
