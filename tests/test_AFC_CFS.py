@@ -5147,6 +5147,21 @@ class TestAfcCFSPrepPostLoad:
 
 
 class TestAfcCFSEjectLane:
+    def test_empty_slot_is_left_alone(self):
+        unit, (lane,) = ready_unit()
+        unit.box.reply(P.GET_FILAMENT_SENSOR_STATE, frame(P.GET_FILAMENT_SENSOR_STATE, b"\x02"))
+        unit.reel_back = Recorder()
+        unit.eject_lane(lane, gcmd=gcmd())
+        assert not unit.reel_back.called
+        assert msgs(unit) == [("info", "CFS CFS_1: lane1 is empty, nothing to eject")]
+
+    def test_slot_with_filament(self):
+        unit, (lane,) = ready_unit()
+        unit.box.reply(P.GET_FILAMENT_SENSOR_STATE, frame(P.GET_FILAMENT_SENSOR_STATE, b"\x01"))
+        unit.reel_back = Recorder(result=(True, "done"))
+        unit.eject_lane(lane, gcmd=gcmd())
+        assert unit.reel_back.calls == [((lane,), {})]
+
     def test_done(self):
         unit, (lane,) = ready_unit()
         unit.reel_back = Recorder(result=(True, "retrude stages OK/OK, box finished"))

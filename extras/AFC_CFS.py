@@ -3262,11 +3262,18 @@ class afcCFS(afcUnit):
 
     def eject_lane(self, lane: AFCLane, gcmd: AFCGcmd) -> None:
         """
-        AFC's eject hook: reel a lane back onto its spool.
+        AFC's eject hook: reel a lane back onto its spool. The box refuses to reel back an empty
+        slot (0x16), so an empty lane, like one AFC just changed from after a runout, is left
+        alone.
 
         :param lane: lane to act on
         :param gcmd: command context, unused here but accepted for interface parity
         """
+        mask = self.read_material_mask()
+        if (mask is not None
+            and not mask & P.slot_bit(lane.index)):
+            self.logger.info(f"CFS {self.name}: {lane.name} is empty, nothing to eject")
+            return
         ok, detail = self.reel_back(lane)
         log = self.logger.info if ok else self.logger.error
         log(f"CFS {self.name}: eject {lane.name}: {detail}")
