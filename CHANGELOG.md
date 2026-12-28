@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - CFS: putting a spool back in the empty slot while its tail was printed made the print pause at the end of the tail, even with a runout lane set.
 - CFS: tail length unknown on the stock template, so a tool change during the tail paused the print. The template now sets `finish_tail_on_runout` and `tail_size`.
+- CFS: changing to the runout lane asked the box to reel back the empty slot, which it refuses with an error.
 
 ## [12-26-2026]
 ### Fixed
