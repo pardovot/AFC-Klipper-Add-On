@@ -1,5 +1,6 @@
 # Minimal stub for Klipper's klippy/extras/pause_resume.py -- only the
-# members actually used by this project's extras/.
+# members actually used by this project's extras/AFC_error.py and
+# extras/AFC_utils.py.
 from gcode import GCodeCommand
 
 class PauseResume:

@@ -2575,6 +2575,21 @@ class TestAfcCFSReadBoxStatus:
         assert unit.read_box_status() == P.ST_OK
         assert (unit.temperature, unit.humidity) == (27, 43)
 
+    def test_reads_box_mode(self):
+        unit, _ = unit_with()
+        unit.online = True
+        unit.box.reply(P.GET_BOX_STATE, frame(P.GET_BOX_STATE, bytes.fromhex("1b2b0002")))
+        unit.read_box_status()
+        assert unit.box_mode == P.BOX_STATE_PRINT_LOCKED
+
+    def test_reply_without_mode_keeps_last_mode(self):
+        unit, _ = unit_with()
+        unit.online = True
+        unit.box_mode = 0x02
+        unit.box.reply(P.GET_BOX_STATE, frame(P.GET_BOX_STATE, bytes.fromhex("1b2b")))
+        unit.read_box_status()
+        assert unit.box_mode == 0x02
+
     def test_short_reply_keeps_last_reading(self):
         unit, _ = unit_with()
         unit.online = True
@@ -2833,6 +2848,19 @@ class TestAfcCFSPoll:
         unit._poll(500.0)
         assert unit._check_enwind.calls == [((P.ST_ENWIND,), {"gcmd": "callback"})]
 
+    def test_box_state_goes_to_the_print_mode_check(self):
+        unit, _ = self._unit()
+        unit._keep_print_mode = Recorder()
+        unit._poll(500.0)
+        assert unit._keep_print_mode.call_count == 1
+
+    def test_no_print_mode_check_when_a_sequence_starts_after_the_heartbeat(self):
+        unit, _ = self._unit()
+        unit._keep_print_mode = Recorder()
+        unit.heartbeat = lambda: setattr(unit, "_operation_depth", 1)
+        unit._poll(500.0)
+        assert not unit._keep_print_mode.called
+
     def test_rearm_checked_after_the_connection_sensors(self):
         unit, _ = self._unit()
         unit._rearm_after_runout = Recorder()
@@ -2918,6 +2946,108 @@ class TestAfcCFSPoll:
         unit.connect = Recorder()
         unit._poll(500.0)
         assert not unit.connect.called
+
+
+class TestAfcCFSKeepPrintMode:
+    def _unit(self, loaded=True, box_mode=0x00, material=0b0001, connected=0b0000):
+        unit, lanes = unit_with(lanes=(1, 2))
+        unit.online = True
+        unit.ensure_print_mode = Recorder()
+        if loaded:
+            lanes[0].tool_loaded = True
+            lanes[0].extruder_obj.lane_loaded = "lane1"
+        unit.box_mode = box_mode
+        unit.material_mask = material
+        unit.connected_mask = connected
+        return unit, lanes
+
+    def test_nothing_loaded(self):
+        unit, _ = self._unit(loaded=False)
+        unit._keep_print_mode()
+        assert not unit.ensure_print_mode.called
+
+    def test_mode_not_read_yet(self):
+        unit, _ = self._unit(box_mode=None)
+        unit._keep_print_mode()
+        assert not unit.ensure_print_mode.called
+
+    def test_already_in_print_mode(self):
+        unit, _ = self._unit(box_mode=P.BOX_STATE_PRINT_LOCKED)
+        unit._keep_print_mode()
+        assert not unit.ensure_print_mode.called
+
+    def test_idle_with_the_spool_in_the_slot(self):
+        unit, (lane, _) = self._unit()
+        unit._keep_print_mode()
+        assert unit.ensure_print_mode.calls == [((lane,), {})]
+        assert unit.trace.events == [("box_idle_with_lane_loaded",
+                                      {"lane": "lane1", "slot": "A",
+                                       "decision": "setting print mode again",
+                                       "box_mode": 0})]
+        assert msgs(unit) == [("info", "CFS CFS_1: box is idle while lane1 is loaded in the "
+                                       "toolhead, setting print mode again")]
+
+    def test_idle_with_a_tail_in_the_hub_path(self):
+        unit, (lane, _) = self._unit(material=0b0000, connected=0b0001)
+        unit._keep_print_mode()
+        assert unit.ensure_print_mode.calls == [((lane,), {})]
+
+    def test_filament_has_left_the_box(self):
+        unit, _ = self._unit(material=0b0000, connected=0b0000)
+        unit._keep_print_mode()
+        assert not unit.ensure_print_mode.called
+        assert msgs(unit) == [("info", "CFS CFS_1: box is idle while lane1 is loaded in the "
+                                       "toolhead, left idle, its filament has left the box")]
+
+    def test_sensors_not_read_yet(self):
+        unit, _ = self._unit(material=None, connected=None)
+        unit._keep_print_mode()
+        assert not unit.ensure_print_mode.called
+
+    @pytest.mark.parametrize("connected", [0b0000, 0b0001])
+    def test_runout_rearm_keeps_the_box_idle(self, connected):
+        unit, (lane, _) = self._unit(connected=connected)
+        lane.tail_pending = True
+        unit._tail_rearmed = True
+        unit._keep_print_mode()
+        assert not unit.ensure_print_mode.called
+        assert msgs(unit) == [("info", "CFS CFS_1: box is idle while lane1 is loaded in the "
+                                       "toolhead, left idle for the runout refill")]
+
+    @pytest.mark.parametrize("pending, rearmed", [(False, True), (True, False)])
+    def test_tail_over_or_not_rearmed_yet(self, pending, rearmed):
+        unit, (lane, _) = self._unit()
+        lane.tail_pending = pending
+        unit._tail_rearmed = rearmed
+        unit._keep_print_mode()
+        assert unit.ensure_print_mode.calls == [((lane,), {})]
+
+    def test_same_decision_logged_once(self):
+        unit, _ = self._unit(material=0b0000, connected=0b0000)
+        unit._keep_print_mode()
+        unit._keep_print_mode()
+        assert len(msgs(unit)) == 1
+        assert len(unit.trace.events) == 1
+
+    def test_logged_again_after_print_mode_came_back(self):
+        unit, _ = self._unit(material=0b0000, connected=0b0000)
+        unit._keep_print_mode()
+        unit.box_mode = P.BOX_STATE_PRINT_LOCKED
+        unit._keep_print_mode()
+        unit.box_mode = 0x00
+        unit._keep_print_mode()
+        assert len(msgs(unit)) == 2
+
+    def test_changed_decision_is_logged(self):
+        unit, _ = self._unit(material=0b0000, connected=0b0001)
+        unit._keep_print_mode()
+        unit.connected_mask = 0b0000
+        unit._keep_print_mode()
+        assert [m for _, m in msgs(unit)] == [
+            "CFS CFS_1: box is idle while lane1 is loaded in the toolhead, setting print mode "
+            "again",
+            "CFS CFS_1: box is idle while lane1 is loaded in the toolhead, left idle, its "
+            "filament has left the box"]
 
 
 class TestAfcCFSClearErrorOutsidePrint:
@@ -3088,23 +3218,27 @@ class TestAfcCFSRearmAfterRunout:
         unit, (lane,) = unit_with()
         unit.online = True
         unit.afc.function.in_print.return_value = True
-        unit._tail_lane = "lane1"
+        lane.tail_pending = True
         lane._load_state = False
         return unit, lane
 
     def test_no_tail(self):
-        unit, _ = self._unit()
-        unit._tail_lane = None
+        unit, lane = self._unit()
+        lane.tail_pending = False
+        unit._tail_clear_since = 100.0
+        unit._tail_rearmed = True
         unit._rearm_after_runout(500.0)
-        assert unit._tail_clear_since is None
+        assert (unit._tail_clear_since, unit._tail_rearmed) == (None, False)
         assert unit.box.sent == []
 
-    def test_print_over_forgets_the_tail(self):
+    def test_print_over_forgets_the_wait(self):
         unit, _ = self._unit()
         unit.afc.function.in_print.return_value = False
+        unit._tail_clear_since = 100.0
+        unit._tail_rearmed = True
         unit._rearm_after_runout(500.0)
-        assert unit._tail_lane is None
-        assert unit._tail_clear_since is None
+        assert (unit._tail_clear_since, unit._tail_rearmed) == (None, False)
+        assert unit.box.sent == []
 
     def test_already_rearmed(self):
         unit, _ = self._unit()
@@ -3534,7 +3668,14 @@ class TestAfcCFSLaneFail:
                                                "toolhead_sensor": False})]
         assert msgs(unit) == [("error", "CFS lane1 (slot A): stage 5 timed out")]
         unit.afc.error.handle_lane_failure.assert_called_once_with(
-            lane, "CFS lane1: stage 5 timed out", gcmd="callback")
+            lane, "CFS lane1: stage 5 timed out", pause=False, gcmd="callback")
+
+    def test_pauses_a_print(self):
+        unit, (lane,) = unit_with()
+        unit.afc.function.in_print.return_value = True
+        unit._lane_fail(lane, "stage 5 timed out", gcmd="callback")
+        unit.afc.error.handle_lane_failure.assert_called_once_with(
+            lane, "CFS lane1: stage 5 timed out", pause=True, gcmd="callback")
 
 
 # Presence
@@ -3550,7 +3691,7 @@ class TestAfcCFSUpdateLanePresence:
         unit.on_filament_insert = Recorder()
         unit.on_filament_remove = Recorder()
         unit.apply_lane_state = Recorder(result="msg")
-        for name in ("set_loaded", "set_unloaded", "_perform_infinite_runout",
+        for name in ("set_loaded", "set_unloaded", "_perform_infinite_runout", "_start_runout",
                      "_perform_pause_runout"):
             setattr(lane, name, Recorder())
         return unit, lane
@@ -3624,20 +3765,21 @@ class TestAfcCFSUpdateLanePresence:
         unit, lane = self._unit(previous=True, tool_loaded=True, printing=False)
         unit.update_lane_presence(lane, False, gcmd=MagicMock())
         assert not lane.set_unloaded.called
-        assert not lane._perform_pause_runout.called
+        assert not lane._start_runout.called
         assert unit.trace.events == []
 
     def test_printing_but_lane_not_loaded(self):
         unit, lane = self._unit(previous=True, tool_loaded=False, printing=True)
         unit.update_lane_presence(lane, False, gcmd=MagicMock())
         assert lane.set_unloaded.called
-        assert not lane._perform_pause_runout.called
+        assert not lane._start_runout.called
 
-    def test_runout_pauses(self):
+    def test_runout_without_a_next_spool(self):
         unit, lane = self._unit(previous=True, tool_loaded=True, printing=True)
         gcmd = MagicMock()
         unit.update_lane_presence(lane, False, gcmd=gcmd)
-        assert lane._perform_pause_runout.calls == [((), {"gcmd": gcmd})]
+        assert lane._start_runout.calls == [((), {"gcmd": gcmd})]
+        assert not lane._perform_pause_runout.called
         assert not lane._perform_infinite_runout.called
         assert unit.trace.events == [("runout", {"lane": "lane1", "slot": "A",
                                                  "runout_lane": None})]
@@ -3647,72 +3789,29 @@ class TestAfcCFSUpdateLanePresence:
         lane.runout_lane = "lane2"
         gcmd = MagicMock()
         unit.update_lane_presence(lane, False, gcmd=gcmd)
-        assert lane._perform_infinite_runout.calls == [((), {"gcmd": gcmd})]
-        assert not lane._perform_pause_runout.called
-
-    def test_runout_prints_the_tail_when_the_toolhead_sensor_watches(self):
-        unit, lane = self._unit(previous=True, tool_loaded=True, printing=True)
-        lane.runout_lane = "lane2"
-        toolhead_sensor(lane)
-        unit._start_tail = Recorder()
-        unit.update_lane_presence(lane, False, gcmd=MagicMock())
-        assert unit._start_tail.calls == [((lane,), {})]
+        assert lane._start_runout.calls == [((), {"gcmd": gcmd})]
         assert not lane._perform_infinite_runout.called
         assert not lane._perform_pause_runout.called
+        assert unit.trace.events == [("runout", {"lane": "lane1", "slot": "A",
+                                                 "runout_lane": "lane2"})]
+
+    def test_runout_that_prints_the_tail_says_how_to_carry_on(self):
+        unit, lane = self._unit(previous=True, tool_loaded=True, printing=True)
+        lane._start_runout = lambda gcmd: setattr(lane, "tail_pending", True)
+        unit.update_lane_presence(lane, False, gcmd=MagicMock())
+        assert msgs(unit) == [
+            ("debug", "CFS lane1: slot A is empty"),
+            ("info", "CFS lane1: put a spool back in slot A to carry on with it after the tail")]
+
+    def test_insert_keeps_a_pending_tail(self):
+        # The old filament is still in the tube, whatever goes in the slot
+        unit, lane = self._unit()
+        lane.tail_pending = True
+        unit.update_lane_presence(lane, True, gcmd=MagicMock())
+        assert lane.tail_pending is True
 
 
-def toolhead_sensor(lane, enabled=True):
-    """Give the lane's extruder a toolhead sensor AFC watches for runout."""
-    lane.extruder_obj.fila_tool_start = SimpleNamespace(
-        runout_helper=SimpleNamespace(sensor_enabled=enabled))
-
-
-class TestAfcCFSToolheadRunoutArmed:
-    def test_sensor_watched(self):
-        unit, (lane,) = unit_with()
-        toolhead_sensor(lane)
-        assert unit._toolhead_runout_armed(lane) is True
-
-    def test_no_toolhead_sensor(self):
-        unit, (lane,) = unit_with()
-        assert unit._toolhead_runout_armed(lane) is False
-
-    def test_toolhead_runout_off(self):
-        unit, (lane,) = unit_with()
-        toolhead_sensor(lane)
-        lane.extruder_obj.enable_runout = False
-        assert unit._toolhead_runout_armed(lane) is False
-
-    def test_sensor_disabled_in_the_gui(self):
-        unit, (lane,) = unit_with()
-        toolhead_sensor(lane, enabled=False)
-        assert unit._toolhead_runout_armed(lane) is False
-
-
-class TestAfcCFSStartTail:
-    def test_with_a_runout_lane(self):
-        unit, (lane,) = unit_with()
-        lane.runout_lane = "lane2"
-        unit._tail_clear_since = 12.0
-        unit._tail_rearmed = True
-        unit._start_tail(lane)
-        assert (unit._tail_lane, unit._tail_clear_since, unit._tail_rearmed) == (
-            "lane1", None, False)
-        assert msgs(unit) == [("info", "CFS lane1: slot A ran out, printing the filament left "
-                                       "in the tube. Put a spool back in slot A to carry on with "
-                                       "it, otherwise AFC will switch to lane2 when the toolhead "
-                                       "sensor runs out")]
-
-    def test_without_a_runout_lane(self):
-        unit, (lane,) = unit_with()
-        unit._start_tail(lane)
-        assert msgs(unit) == [("info", "CFS lane1: slot A ran out, printing the filament left "
-                                       "in the tube. Put a spool back in slot A to carry on with "
-                                       "it, otherwise AFC will pause when the toolhead sensor "
-                                       "runs out")]
-
-
-class TestAfcCFSHandleToolheadRunout:
+class TestAfcCFSHandleTailEnd:
     def _unit(self, mask=0b0000, runout_lane=None):
         unit, (lane, lane2) = unit_with(lanes=(1, 2))
         unit.online = True
@@ -3720,28 +3819,19 @@ class TestAfcCFSHandleToolheadRunout:
         lane.runout_lane = runout_lane
         lane2.prep_state = True
         lane._load_state = True
-        unit._tail_lane = "lane1"
+        lane.tail_pending = True
         unit.box.on(P.GET_FILAMENT_SENSOR_STATE,
                     lambda req: frame(P.GET_FILAMENT_SENSOR_STATE, bytes([mask])))
-        for name in ("save_pos", "CHANGE_TOOL", "restore_pos", "run_script"):
+        for name in ("save_pos", "CHANGE_TOOL", "restore_pos"):
             setattr(unit.afc, name, Recorder())
         unit.afc.save_vars.reset_mock()
         lane.set_tool_unloaded = Recorder()
-        lane.set_unloaded = Recorder()
         return unit, lane, lane2
-
-    def test_not_the_end_of_a_tail(self):
-        unit, lane, _ = self._unit()
-        unit._tail_lane = None
-        assert unit.handle_toolhead_runout(lane, gcmd=MagicMock()) is False
-        assert unit.box.sent == []
-        assert not unit.afc.CHANGE_TOOL.called
 
     def test_spool_back_in_the_slot_is_loaded(self):
         unit, lane, _ = self._unit(mask=0b0001, runout_lane="lane2")
         gcmd = MagicMock()
-        assert unit.handle_toolhead_runout(lane, gcmd=gcmd) is True
-        assert unit._tail_lane is None
+        assert unit.handle_tail_end(lane, gcmd=gcmd) is True
         pause_resume = unit.afc.error.pause_resume
         assert pause_resume.send_pause_command.call_count == 1
         assert unit.afc.save_pos.call_count == 1
@@ -3749,30 +3839,25 @@ class TestAfcCFSHandleToolheadRunout:
         assert lane._load_state is False
         assert unit.afc.save_vars.call_count == 1
         assert unit.afc.CHANGE_TOOL.calls == [((lane,), {"restore_pos": False, "gcmd": gcmd})]
-        assert not lane.set_unloaded.called
-        assert not unit.afc.run_script.called               # same lane: no mapping swap
         assert unit.afc.restore_pos.call_count == 1
         assert pause_resume.send_resume_command.call_count == 1
         assert unit.trace.events == [("refill", {"lane": "lane1", "slot": "A",
                                                  "target": "lane1"})]
-        assert msgs(unit) == [("info", "CFS lane1: filament from slot A used up, loading lane1")]
+        assert msgs(unit) == [
+            ("info", "CFS lane1: tail from slot A used up, loading the new spool in it")]
 
-    def test_runout_lane_takes_over(self):
-        unit, lane, lane2 = self._unit(runout_lane="lane2")
-        gcmd = MagicMock()
-        assert unit.handle_toolhead_runout(lane, gcmd=gcmd) is True
-        assert unit.afc.CHANGE_TOOL.calls == [((lane2,), {"restore_pos": False, "gcmd": gcmd})]
-        assert lane.set_unloaded.calls == [((), {"gcmd": gcmd})]
-        assert unit.afc.run_script.calls == [
-            (("AFC_SWAP_MAPPING FROM=lane1 TO=lane2",), {"gcmd": gcmd})]
-        assert unit.afc.error.pause_resume.send_resume_command.call_count == 1
+    def test_runout_lane_is_left_to_afc(self):
+        unit, lane, _ = self._unit(runout_lane="lane2")
+        assert unit.handle_tail_end(lane, gcmd=MagicMock()) is False
+        assert lane.tail_pending is True                    # AFC skips the unload on it
+        assert not lane.set_tool_unloaded.called
+        assert not unit.afc.CHANGE_TOOL.called
+        assert unit.afc.error.pause_resume.send_pause_command.call_count == 0
 
     def test_failed_load_stays_paused(self):
-        unit, lane, _ = self._unit(runout_lane="lane2")
-        unit.afc.CHANGE_TOOL = Recorder()
+        unit, lane, _ = self._unit(mask=0b0001)
         unit.afc.error_state = True
-        assert unit.handle_toolhead_runout(lane, gcmd=MagicMock()) is True
-        assert not unit.afc.run_script.called
+        assert unit.handle_tail_end(lane, gcmd=MagicMock()) is True
         assert not unit.afc.restore_pos.called
         assert unit.afc.error.pause_resume.send_resume_command.call_count == 0
 
@@ -3780,7 +3865,7 @@ class TestAfcCFSHandleToolheadRunout:
         unit, lane, _ = self._unit()
         gcmd = MagicMock()
         unit.afc.error.AFC_error = Recorder()
-        assert unit.handle_toolhead_runout(lane, gcmd=gcmd) is True
+        assert unit.handle_tail_end(lane, gcmd=gcmd) is True
         assert lane.set_tool_unloaded.calls == [((), {"normal_toolchange": True, "gcmd": gcmd})]
         assert lane._load_state is False
         assert unit.afc.save_vars.call_count == 1
@@ -3790,6 +3875,15 @@ class TestAfcCFSHandleToolheadRunout:
         assert unit.afc.error.pause_resume.send_pause_command.call_count == 0
         assert not unit.afc.CHANGE_TOOL.called
         assert unit.trace.events == [("refill", {"lane": "lane1", "slot": "A", "target": None})]
+
+
+class TestAfcCFSKeepsTailLoaded:
+    @pytest.mark.parametrize("next_lane, keeps", [(None, True), ("lane1", True),
+                                                  ("lane2", False)])
+    def test_only_a_change_to_another_lane_purges(self, next_lane, keeps):
+        unit, (lane,) = unit_with()
+        unit.afc.next_lane_load = next_lane
+        assert unit.keeps_tail_loaded(lane) is keeps
 
 
 class TestAfcCFSRefillTarget:
@@ -4310,7 +4404,7 @@ class TestAfcCFSCmdToolLoad:
 
     def _failed(self, unit, lane, message, gcmd):
         unit.afc.error.handle_lane_failure.assert_called_once_with(
-            lane, f"CFS lane1: {message}", gcmd=gcmd)
+            lane, f"CFS lane1: {message}", pause=False, gcmd=gcmd)
         assert msgs(unit)[-1] == ("error", f"CFS lane1 (slot A): {message}")
 
     def test_offline_box_connects(self):
@@ -4362,7 +4456,7 @@ class TestAfcCFSCmdToolLoad:
         cmd = gcmd()
         unit.cmd_AFC_CFS_TOOL_LOAD(lane, cmd)
         unit.afc.error.handle_lane_failure.assert_called_once_with(
-            lane, "CFS lane2: no filament in slot B", gcmd=cmd)
+            lane, "CFS lane2: no filament in slot B", pause=False, gcmd=cmd)
         assert unit.attempts == []
 
     def test_presence_unknown_still_loads(self):
@@ -4712,7 +4806,7 @@ class TestAfcCFSCmdToolUnload:
 
     def _failed(self, unit, lane, message, gcmd):
         unit.afc.error.handle_lane_failure.assert_called_once_with(
-            lane, f"CFS lane1: {message}", gcmd=gcmd)
+            lane, f"CFS lane1: {message}", pause=False, gcmd=gcmd)
         assert msgs(unit)[-1] == ("error", f"CFS lane1 (slot A): {message}")
 
     def test_unloads(self):
@@ -4787,6 +4881,16 @@ class TestAfcCFSCmdToolUnload:
         assert lane._load_state is True
         assert not unit._mark_tool_state.called
 
+    def test_failed_unload_gives_the_box_print_mode_back(self):
+        # The unload left the box idle while the lane stays loaded
+        unit, lane = self._unit()
+        lane._load_state = True
+        unit._retract_to_box = Recorder(result=(False, "box did not answer RETRUDE start"))
+        unit.box.reply(P.GET_BOX_STATE, frame(P.GET_BOX_STATE, bytes.fromhex("171e0000")))
+        unit.cmd_AFC_CFS_TOOL_UNLOAD(lane, gcmd())
+        assert unit.box.keys()[-2:] == [(1, P.GET_BOX_STATE, b""),
+                                        (1, P.SET_BOX_MODE, b"\x01\x00")]
+
     def test_unit_unload_lane(self):
         # AFC's unload hook: the same unload, then the post-unload macro
         unit, lane = self._unit()
@@ -4854,7 +4958,8 @@ class TestAfcCFSCmdToolUnload:
         cmd = gcmd()
         unit.cmd_AFC_CFS_TOOL_UNLOAD(lane, cmd)
         assert unit.box.keys() == [(1, P.GET_FILAMENT_SENSOR_STATE, b"\x00"),
-                                   (1, P.SET_BOX_MODE, b"\x00\x01")]
+                                   (1, P.SET_BOX_MODE, b"\x00\x01"),
+                                   (1, P.GET_BOX_STATE, b"")]
         debug = [m for lvl, m in msgs(unit) if lvl == "debug"]
         assert debug[0].startswith("Traceback") and debug[0].rstrip().endswith(
             "RuntimeError: serial gone")
@@ -4875,6 +4980,7 @@ class TestAfcCFSEmptySlotUnload:
         lane._load_state = True
         unit.afc.next_lane_load = next_lane
         unit._mark_tool_state = Recorder()
+        unit.ensure_print_mode = Recorder()
         return unit, lane
 
     def test_box_offline(self):
@@ -4903,7 +5009,7 @@ class TestAfcCFSEmptySlotUnload:
         assert unit._mark_tool_state.calls == [((lane,), {"loaded": False, "gcmd": cmd})]
         assert unit.trace.events == [("empty_slot_unload", {"lane": "lane1", "slot": "A",
                                                             "left_in_tube": False})]
-        assert msgs(unit) == [("info", "CFS lane1: slot A is empty and the toolhead sensor is "
+        assert msgs(unit) == [("info", "CFS lane1: slot A ran out and the toolhead sensor is "
                                        "clear, nothing to unload")]
         assert unit.box.fns() == [P.GET_FILAMENT_SENSOR_STATE]
 
@@ -4916,12 +5022,27 @@ class TestAfcCFSEmptySlotUnload:
         assert unit.trace.events == [("empty_slot_unload", {"lane": "lane1", "slot": "A",
                                                             "left_in_tube": True,
                                                             "next_lane": None})]
-        assert msgs(unit) == [("info", "CFS lane1: slot A is empty, so the filament left in the "
+        assert msgs(unit) == [("info", "CFS lane1: slot A ran out, so the filament left in the "
                                        "tube stays loaded. The next print with lane1 uses it "
                                        "up, or pull it out at the toolhead and unload lane1 "
                                        "again")]
         assert not unit.afc.error.handle_lane_failure.called
         assert unit.box.fns() == [P.GET_FILAMENT_SENSOR_STATE]
+        assert unit.ensure_print_mode.calls == [((lane,), {})]
+
+    def test_new_spool_in_the_slot_keeps_the_tail_loaded(self):
+        unit, lane = self._unit(mask=0b0001)
+        lane.tail_pending = True
+        assert unit._empty_slot_unload(lane, gcmd=gcmd()) is True
+        assert unit._mark_tool_state.calls[0][1]["loaded"] is True
+        assert unit.ensure_print_mode.calls == [((lane,), {})]
+
+    def test_box_readied_for_a_refill_stays_idle(self):
+        unit, lane = self._unit(mask=0b0001)
+        lane.tail_pending = True
+        unit._tail_rearmed = True
+        assert unit._empty_slot_unload(lane, gcmd=gcmd()) is True
+        assert not unit.ensure_print_mode.called
 
     def test_reload_of_the_same_lane_keeps_the_tail_loaded(self):
         unit, lane = self._unit(next_lane="lane1")
@@ -4932,12 +5053,13 @@ class TestAfcCFSEmptySlotUnload:
         unit, lane = self._unit(next_lane="lane3")
         cmd = gcmd()
         assert unit._empty_slot_unload(lane, gcmd=cmd) is False
-        message = ("slot A is empty, so the filament left in the tube can't go back into the "
+        message = ("slot A ran out, so the filament left in the tube can't go back into the "
                    "box. Pull it out at the toolhead, unload lane1 again, then load lane3")
         unit.afc.error.handle_lane_failure.assert_called_once_with(
-            lane, f"CFS lane1: {message}", gcmd=cmd)
+            lane, f"CFS lane1: {message}", pause=False, gcmd=cmd)
         assert msgs(unit) == [("error", f"CFS lane1 (slot A): {message}")]
         assert not unit._mark_tool_state.called
+        assert unit.ensure_print_mode.calls == [((lane,), {})]
         assert unit.trace.events[0] == ("empty_slot_unload", {"lane": "lane1", "slot": "A",
                                                               "left_in_tube": True,
                                                               "next_lane": "lane3"})
@@ -5497,6 +5619,27 @@ class TestAfcCFSApplyLaneState:
         assert (lane.prep_state, lane.loaded_to_hub, lane._load_state) == (False, False, False)
         assert unit.lane_not_ready.calls == [((lane,), {"gcmd": gcmd})]
         assert not unit.lane_loaded.called
+        assert not unit.ensure_print_mode.called
+
+    def test_empty_slot_with_a_tail_in_the_toolhead(self):
+        unit, lane = self._unit()
+        unit.connected_mask = 0b0001
+        lane.tool_loaded = True
+        lane.extruder_obj.lane_loaded = "lane1"
+        gcmd = MagicMock()
+        assert (unit.apply_lane_state(lane, False, gcmd=gcmd)
+                == "EMPTY, FILAMENT LEFT IN THE TUBE in ToolHead")
+        assert unit.lane_not_ready.calls == [((lane,), {"gcmd": gcmd})]
+        assert unit.ensure_print_mode.calls == [((lane,), {})]
+        assert not unit.lane_tool_loaded.called
+
+    def test_empty_slot_while_the_extruder_holds_another_lane(self):
+        unit, lane = self._unit()
+        unit.connected_mask = 0
+        lane.tool_loaded = True
+        lane.extruder_obj.lane_loaded = "lane2"
+        assert unit.apply_lane_state(lane, False, gcmd=MagicMock()) == "EMPTY READY FOR SPOOL"
+        assert not unit.ensure_print_mode.called
 
     def test_spool_in_the_slot(self):
         unit, lane = self._unit()
