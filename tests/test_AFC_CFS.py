@@ -2971,8 +2971,9 @@ class TestAfcCFSKeepPrintMode:
         unit._keep_print_mode()
         assert not unit.ensure_print_mode.called
 
-    def test_already_in_print_mode(self):
-        unit, _ = self._unit(box_mode=P.BOX_STATE_PRINT_LOCKED)
+    @pytest.mark.parametrize("box_mode", [P.BOX_STATE_PRINT_LOCKED, 0x04])
+    def test_print_mode_and_a_latched_error_are_left_alone(self, box_mode):
+        unit, _ = self._unit(box_mode=box_mode)
         unit._keep_print_mode()
         assert not unit.ensure_print_mode.called
 

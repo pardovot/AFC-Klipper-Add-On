@@ -187,11 +187,12 @@ CONN_STOP = 0x00
 CONN_EXTRUDE = 0x01
 CONN_RETRUDE = 0x02
 
-# SET_PRE_LOADING action byte
 # GET_BOX_STATE data[3]: 0x02 while a slot is in print mode (SET_BOX_MODE
-# [slot][PRINT]), 0x00 in feed/change mode
+# [slot][PRINT]), a runout included, 0x00 in feed/change mode, 0x04 with a latched error
 BOX_STATE_PRINT_LOCKED = 0x02
+BOX_STATE_IDLE = 0x00
 
+# SET_PRE_LOADING action byte
 PRELOAD_CLOSE = 0x00
 PRELOAD_OPEN = 0x01
 PRELOAD_RUN = 0x02
@@ -2088,12 +2089,12 @@ class afcCFS(afcUnit):
         emptied slot included, stops at the box once the buffer is empty. Set print mode again
         when the last poll found the box out of it while a lane is loaded, unless that lane's
         filament has left the box: its slot and hub path both empty, or the runout re-arm put
-        the box in idle on purpose so a refill gets drawn in.
+        the box in idle on purpose so a refill gets drawn in. A box with a latched error, like
+        a stuck spool, keeps it until the recovery from that error.
         """
         lane = self.loaded_lane()
         if (lane is None
-            or self.box_mode is None
-            or self.box_mode == P.BOX_STATE_PRINT_LOCKED):
+            or self.box_mode != P.BOX_STATE_IDLE):
             self._print_mode_note = None
             return
         bit = P.slot_bit(lane.index)
