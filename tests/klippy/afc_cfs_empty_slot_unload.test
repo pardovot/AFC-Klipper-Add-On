@@ -27,4 +27,4 @@ TOOL_UNLOAD LANE=lane1
 ASSERT TEST="{ printer['AFC_extruder extruder'].lane_loaded == none }"
 ASSERT TEST="{ '11:0100' not in printer['cfs_box_sim'].frames }"
 ASSERT TEST="{ not printer['AFC'].error_state }"
-EXPECT_LOG slot A is empty, so the filament left in the tube stays loaded
+EXPECT_LOG slot A ran out, so the filament left in the tube stays loaded

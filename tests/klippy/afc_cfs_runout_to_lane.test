@@ -1,0 +1,26 @@
+# Slot A runs out during a print and stays empty: once the tail is used up AFC loads
+# the runout lane and resumes, without asking the box to reel back the empty slot.
+DICTIONARY stm32h723.dict
+CONFIG afc_cfs_runout_to_lane.cfg
+
+PREP
+REACTOR_PAUSE DELAY=1
+G28
+SET_ATTR OBJECT=extruder ATTR=heater.min_extrude_temp VALUE=-50.0
+SET_ATTR OBJECT="AFC_lane lane1" ATTR=extruder_temp VALUE=1.0
+SET_ATTR OBJECT="AFC_lane lane2" ATTR=extruder_temp VALUE=1.0
+SET_RUNOUT LANE=lane1 RUNOUT=lane2
+
+TOOL_LOAD LANE=lane1
+SET_ATTR OBJECT=print_stats ATTR=state VALUE="'printing'"
+
+CFS_SIM SLOTS=2 CONNECTED=0
+REACTOR_PAUSE DELAY=1
+CFS_SIM CLEAR_FRAMES=1
+CFS_SIM TOOLHEAD=0 RUNOUT=1
+REACTOR_PAUSE DELAY=3
+ASSERT TEST="{ not printer['pause_resume'].is_paused }"
+ASSERT TEST="{ not printer['AFC'].error_state }"
+ASSERT TEST="{ printer['AFC_extruder extruder'].lane_loaded == 'lane2' }"
+ASSERT TEST="{ '10:020600' in printer['cfs_box_sim'].frames }"
+ASSERT TEST="{ '11:0100' not in printer['cfs_box_sim'].frames and '11:0101' not in printer['cfs_box_sim'].frames }"

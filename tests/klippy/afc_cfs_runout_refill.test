@@ -1,6 +1,7 @@
 # Slot A runs out during a print: AFC keeps printing the filament in the tube
 # instead of unloading an empty slot (the box refuses that with 0x16). A spool put
-# back in slot A is loaded once the toolhead sensor runs out, and the print resumes.
+# back in slot A is loaded once the toolhead sensor runs out, even with a runout lane
+# set, and the print resumes.
 DICTIONARY stm32h723.dict
 CONFIG afc_cfs_runout_refill.cfg
 
@@ -9,6 +10,8 @@ REACTOR_PAUSE DELAY=1
 G28
 SET_ATTR OBJECT=extruder ATTR=heater.min_extrude_temp VALUE=-50.0
 SET_ATTR OBJECT="AFC_lane lane1" ATTR=extruder_temp VALUE=1.0
+SET_ATTR OBJECT="AFC_lane lane2" ATTR=extruder_temp VALUE=1.0
+SET_RUNOUT LANE=lane1 RUNOUT=lane2
 
 TOOL_LOAD LANE=lane1
 SET_ATTR OBJECT=print_stats ATTR=state VALUE="'printing'"
@@ -30,5 +33,5 @@ ASSERT TEST="{ not printer['AFC'].error_state }"
 ASSERT TEST="{ printer['AFC_extruder extruder'].lane_loaded == 'lane1' }"
 ASSERT TEST="{ '10:010600' in printer['cfs_box_sim'].frames }"
 ASSERT TEST="{ '11:0100' not in printer['cfs_box_sim'].frames and '11:0101' not in printer['cfs_box_sim'].frames }"
-EXPECT_LOG slot A ran out, printing the filament left in the tube
-EXPECT_LOG filament from slot A used up, loading lane1
+EXPECT_LOG put a spool back in slot A to carry on with it after the tail
+EXPECT_LOG tail from slot A used up, loading the new spool in it
