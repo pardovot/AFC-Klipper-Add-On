@@ -35,6 +35,7 @@ from extras.AFC_CFS import (
 )
 from tests.cfs_helpers import (
     CfsConfig,
+    CfsExtruder,
     FakeMutex,
     RecTrace,
     Recorder,
@@ -3049,6 +3050,275 @@ class TestAfcCFSKeepPrintMode:
             "again",
             "CFS CFS_1: box is idle while lane1 is loaded in the toolhead, left idle, its "
             "filament has left the box"]
+
+
+class ToolheadSwitch:
+    """A filament switch as AFC_extruder's fila_tool_start."""
+
+    def __init__(self, enabled=True):
+        self.runout_helper = MagicMock(sensor_enabled=enabled)
+
+
+class MotionSensorWithSwitch(ToolheadSwitch):
+    """A motion sensor that also has a filament switch, like the Snapmaker U1's."""
+
+    def __init__(self, pressed):
+        super().__init__()
+        self.runout_buttun_state = pressed
+
+
+class TestAfcCFSUnloadMissingFilament:
+    def _unit(self, **kwargs):
+        unit, lanes = unit_with(lanes=(1, 2), **kwargs)
+        unit.online = True
+        lane = lanes[0]
+        lane._afc_prep_done = True
+        lane.tool_loaded = True
+        lane.extruder_obj.lane_loaded = lane.name
+        lane.extruder_obj.has_toolhead_sensor = True
+        lane.extruder_obj.fila_tool_start = ToolheadSwitch()
+        unit.afc.current = lane.name
+        unit.afc.save_vars = Recorder()
+        unit.reset_box_mode = Recorder()
+        return unit, lane
+
+    def _check(self, unit, connected=0, seconds=5.0):
+        unit._unload_missing_filament(connected, 500.0, gcmd="callback")
+        unit._unload_missing_filament(connected, 500.0 + seconds, gcmd="callback")
+
+    def _kept(self, unit, lane):
+        return (lane.tool_loaded
+                and lane.extruder_obj.lane_loaded == lane.name
+                and not unit.reset_box_mode.called
+                and not unit.afc.save_vars.called)
+
+    def test_marked_unloaded(self):
+        unit, lane = self._unit()
+        lane.tail_pending = True
+        lane._load_state = True
+        lane.set_tool_unloaded = Recorder()
+        self._check(unit)
+        assert lane.set_tool_unloaded.calls == [((), {"normal_toolchange": True,
+                                                      "gcmd": "callback"})]
+        assert lane._load_state is False
+        assert unit.reset_box_mode.call_count == 1
+        assert unit.afc.save_vars.call_count == 1
+        assert unit.trace.events == [("filament_gone", {"lane": "lane1", "slot": "A"})]
+        assert msgs(unit) == [("info", "CFS lane1: neither the box nor the toolhead sensor sees "
+                                       "its filament, so it is no longer marked as loaded. If a "
+                                       "piece is left in the tube, pull it out before the next "
+                                       "load")]
+
+    def test_lane_state_after_it(self):
+        unit, lane = self._unit()
+        lane.tail_pending = True
+        self._check(unit)
+        assert not lane.tool_loaded
+        assert not lane.tail_pending
+        assert lane.extruder_obj.lane_loaded is None
+        assert unit._filament_gone_since == {}
+
+    @pytest.mark.parametrize("material", [0b0000, 0b0001])
+    def test_slot_sensor_does_not_matter(self, material):
+        unit, lane = self._unit()
+        unit.material_mask = material
+        self._check(unit)
+        assert not lane.tool_loaded
+
+    def test_not_before_the_delay(self):
+        unit, lane = self._unit()
+        self._check(unit, seconds=4.9)
+        assert self._kept(unit, lane)
+
+    def test_filament_in_the_hub_path(self):
+        unit, lane = self._unit()
+        self._check(unit, connected=0b0001)
+        assert self._kept(unit, lane)
+
+    def test_another_slots_filament_in_the_hub_path_does_not_matter(self):
+        unit, lane = self._unit()
+        self._check(unit, connected=0b0010)
+        assert not lane.tool_loaded
+
+    def test_tail_at_the_toolhead_sensor(self):
+        unit, lane = self._unit()
+        lane.extruder_obj.tool_start_state = True
+        self._check(unit)
+        assert self._kept(unit, lane)
+
+    @pytest.mark.parametrize("sensor", ["hub path", "toolhead"])
+    def test_filament_seen_again_restarts_the_wait(self, sensor):
+        unit, lane = self._unit()
+        unit._unload_missing_filament(0, 500.0, gcmd="callback")
+        lane.extruder_obj.tool_start_state = sensor == "toolhead"
+        unit._unload_missing_filament(int(sensor == "hub path"), 503.0, gcmd="callback")
+        lane.extruder_obj.tool_start_state = False
+        unit._unload_missing_filament(0, 504.0, gcmd="callback")
+        unit._unload_missing_filament(0, 508.9, gcmd="callback")
+        assert self._kept(unit, lane)
+        unit._unload_missing_filament(0, 509.0, gcmd="callback")
+        assert not lane.tool_loaded
+
+    def test_left_alone_in_a_print_or_pause(self):
+        unit, lane = self._unit()
+        unit.afc.function.in_print.return_value = True
+        self._check(unit)
+        assert self._kept(unit, lane)
+
+    def test_print_start_restarts_the_wait(self):
+        unit, lane = self._unit()
+        unit._unload_missing_filament(0, 500.0, gcmd="callback")
+        unit.afc.function.in_print.return_value = True
+        unit._unload_missing_filament(0, 503.0, gcmd="callback")
+        unit.afc.function.in_print.return_value = False
+        unit._unload_missing_filament(0, 506.0, gcmd="callback")
+        assert self._kept(unit, lane)
+
+    def test_left_alone_during_a_tool_change(self):
+        unit, lane = self._unit()
+        unit.afc.next_lane_load = "lane2"
+        self._check(unit)
+        assert self._kept(unit, lane)
+
+    def test_before_prep(self):
+        unit, lane = self._unit()
+        lane._afc_prep_done = False
+        self._check(unit)
+        assert self._kept(unit, lane)
+
+    def test_nothing_loaded(self):
+        unit, lane = self._unit()
+        lane.tool_loaded = False
+        lane.extruder_obj.lane_loaded = None
+        self._check(unit)
+        assert not unit.reset_box_mode.called
+        assert msgs(unit) == []
+
+    def test_toolhead_loaded_from_another_unit(self):
+        unit, lane = self._unit()
+        lane.extruder_obj.lane_loaded = "lane9"
+        self._check(unit)
+        assert lane.extruder_obj.lane_loaded == "lane9"
+        assert not unit.reset_box_mode.called
+
+    def test_lane_in_a_parked_toolhead_keeps_the_active_spool(self):
+        unit, lane = self._unit()
+        unit.afc.current = "lane9"
+        lane.set_tool_unloaded = Recorder()
+        self._check(unit)
+        assert lane.set_tool_unloaded.calls == [((), {"normal_toolchange": False,
+                                                      "gcmd": "callback"})]
+
+    def test_lanes_of_two_toolheads_are_checked_separately(self):
+        unit, lane = self._unit()
+        other = unit.lanes["lane2"]
+        other.extruder_obj = CfsExtruder("extruder1")
+        other._afc_prep_done = True
+        other.tool_loaded = True
+        other.extruder_obj.lane_loaded = "lane2"
+        other.extruder_obj.has_toolhead_sensor = True
+        other.extruder_obj.fila_tool_start = ToolheadSwitch()
+        self._check(unit, connected=0b0001)
+        assert lane.tool_loaded
+        assert not other.tool_loaded
+
+    # Toolhead sensors that can't tell there is no filament
+
+    def test_no_toolhead_sensor(self):
+        unit, lane = self._unit()
+        lane.extruder_obj.has_toolhead_sensor = False
+        lane.extruder_obj.fila_tool_start = None
+        self._check(unit)
+        assert self._kept(unit, lane)
+
+    def test_virtual_sensor(self):
+        unit, lane = self._unit()
+        lane.extruder_obj.tool_start = "virtual"
+        lane.extruder_obj.has_toolhead_sensor = False
+        self._check(unit)
+        assert self._kept(unit, lane)
+
+    def test_buffer_as_the_sensor(self):
+        unit, lane = self._unit()
+        lane.extruder_obj.tool_start = "buffer"
+        lane.extruder_obj.fila_tool_start = None
+        self._check(unit)
+        assert self._kept(unit, lane)
+
+    def test_disabled_sensor(self):
+        unit, lane = self._unit()
+        lane.extruder_obj.fila_tool_start = ToolheadSwitch(enabled=False)
+        self._check(unit)
+        assert self._kept(unit, lane)
+
+    def test_motion_sensor_without_a_switch(self):
+        unit, lane = self._unit()
+        lane.extruder_obj.tool_start = None
+        self._check(unit)
+        assert self._kept(unit, lane)
+
+    @pytest.mark.parametrize("pressed", [True, False])
+    def test_motion_sensor_with_a_switch(self, pressed):
+        unit, lane = self._unit()
+        lane.extruder_obj.tool_start = None
+        lane.extruder_obj.fila_tool_start = MotionSensorWithSwitch(pressed)
+        self._check(unit)
+        assert lane.tool_loaded is pressed
+
+    # From the poll
+
+    def _poll_unit(self):
+        unit, lane = self._unit()
+        unit._queue_startup_tag_reads = Recorder()
+        unit._trace_print_state = Recorder()
+        unit._keep_print_mode = Recorder()
+        unit.box.on(P.GET_FILAMENT_SENSOR_STATE,
+                    lambda req: frame(P.GET_FILAMENT_SENSOR_STATE, b"\x00"))
+        return unit, lane
+
+    def test_polled(self):
+        unit, lane = self._poll_unit()
+        unit._poll(500.0)
+        assert lane.tool_loaded
+        unit._poll(505.0)
+        assert not lane.tool_loaded
+
+    def test_no_reply_is_not_an_empty_path(self):
+        unit, lane = self._poll_unit()
+        unit.box.on(P.GET_FILAMENT_SENSOR_STATE, lambda req: None)
+        unit._poll(500.0)
+        unit._poll(505.0)
+        assert lane.tool_loaded
+
+    def test_box_sequence_restarts_the_wait(self):
+        unit, lane = self._poll_unit()
+        unit._poll(500.0)
+        unit._operation_depth = 1
+        unit._poll(503.0)
+        unit._operation_depth = 0
+        unit._poll(506.0)
+        assert lane.tool_loaded
+
+    def test_box_sequence_starting_during_the_sensor_read(self):
+        unit, lane = self._poll_unit()
+        unit._poll(500.0)
+
+        def read(req):
+            if req.data == b"\x01":
+                unit._operation_depth = 1
+            return frame(P.GET_FILAMENT_SENSOR_STATE, b"\x00")
+        unit.box.on(P.GET_FILAMENT_SENSOR_STATE, read)
+        unit._poll(505.0)
+        assert lane.tool_loaded
+        assert not unit.reset_box_mode.called
+
+    def test_going_offline_restarts_the_wait(self):
+        unit, lane = self._poll_unit()
+        unit._poll(500.0)
+        unit._set_offline("no reply")
+        unit.online = True
+        unit._poll(506.0)
+        assert lane.tool_loaded
 
 
 class TestAfcCFSClearErrorOutsidePrint:

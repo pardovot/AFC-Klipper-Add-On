@@ -5,6 +5,10 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [12-29-2026]
+### Fixed
+- CFS: a lane whose filament was extruded or pulled out by hand outside a print stayed marked as loaded, so the slot stayed red, a new spool was ignored and the next print ran without filament. It is now marked unloaded once neither the box nor the toolhead sensor sees filament.
+
 ## [12-28-2026]
 ### Added
 - CFS: a spool put back in the empty slot while its tail is printed is loaded once the tail is used up, instead of changing to the runout lane. The box is set to draw it in once the tail has left it.

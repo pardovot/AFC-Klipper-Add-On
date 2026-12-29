@@ -236,6 +236,11 @@ TOOLHEAD_SENSOR_CHECK_INTERVAL = 0.01
 # path sensor stops seeing the tail (measured in captures of the stock firmware).
 RUNOUT_REARM_DELAY = 67.0
 
+# Outside a print, a loaded lane that neither the hub path nor the toolhead sensor has seen for
+# this many seconds is marked unloaded. Longer than a sensor bounce or a sensor still reporting
+# its first state after a restart.
+FILAMENT_GONE_DELAY = 5.0
+
 # Slot bits, physical left-to-right. AFC lane index 1..4 maps to A..D.
 SLOT_BITS = (0x01, 0x02, 0x04, 0x08)
 SLOT_LETTERS = ("A", "B", "C", "D")
@@ -1473,6 +1478,8 @@ class afcCFS(afcUnit):
         # box has been readied for a spool put back in
         self._tail_clear_since: Optional[float] = None
         self._tail_rearmed = False
+        # Per loaded lane: since when no sensor sees its filament, see _unload_missing_filament
+        self._filament_gone_since: Dict[str, float] = {}
         self._operation_depth = 0
         self._quiet_requests = False
         self._poll_timer = None
@@ -1717,6 +1724,7 @@ class afcCFS(afcUnit):
         self.online = False
         self.temperature = None
         self.humidity = None
+        self._filament_gone_since.clear()
 
     # Box requests (used by lanes)
 
@@ -2014,6 +2022,7 @@ class afcCFS(afcUnit):
         if self.transport.busy:
             return eventtime + self.poll_interval
         if self.bus.operation_active:
+            self._filament_gone_since.clear()
             # Another box's sequence can outlast the 60 s after which this box goes red
             if (self.online
                 and eventtime - self._last_request >= KEEPALIVE_INTERVAL):
@@ -2054,6 +2063,7 @@ class afcCFS(afcUnit):
                 connected = self.read_connected_mask()
                 if connected is not None:
                     self._mirror_connections(connected)
+                    self._unload_missing_filament(connected, eventtime, gcmd="callback")
                 self._rearm_after_runout(eventtime)
             if not self.bus.operation_active:
                 self.read_buffer_state()
@@ -2219,6 +2229,63 @@ class afcCFS(afcUnit):
         self.pre_loading(P.PRELOAD_OPEN)
         self._lane_trace(lane, "runout_rearm")
         self.logger.debug(f"CFS {lane.name}: tail has left the box, auto preload on")
+
+    def _unload_missing_filament(self, connected: int, now: float, *, gcmd: AFCGcmd) -> None:
+        """
+        Outside a print, mark a loaded lane unloaded once its filament is gone from both the hub
+        path and the toolhead sensor, because it was extruded or pulled out by hand or its tail
+        was used up. Left loaded, the next print would skip its load and print without filament,
+        and the box would stay in print mode, where it ignores a new spool.
+
+        The slot sensor doesn't count, a new spool may be in the slot already. During a print or
+        a pause the runout handling owns the lane.
+
+        :param connected: connection bitmask just read
+        :param now: reactor time
+        :param gcmd: command context the led macros are run through
+        """
+        # A load or unload can start while the poll waits for the sensor reply
+        if (self.bus.operation_active
+            or self.afc.next_lane_load is not None
+            or self.afc.function.in_print()):
+            self._filament_gone_since.clear()
+            return
+        for lane in self.lanes.values():
+            if (not lane._afc_prep_done
+                or not lane.tool_loaded
+                or lane.extruder_obj.lane_loaded != lane.name
+                or connected & P.slot_bit(lane.index)
+                or not self._toolhead_sensor_shows_empty(lane)):
+                self._filament_gone_since.pop(lane.name, None)
+                continue
+            if now - self._filament_gone_since.setdefault(lane.name, now) < FILAMENT_GONE_DELAY:
+                continue
+            del self._filament_gone_since[lane.name]
+            # A lane in a parked toolhead isn't the one with the active spool
+            lane.set_tool_unloaded(normal_toolchange=self.afc.current == lane.name, gcmd=gcmd)
+            lane._load_state = False
+            self._lane_trace(lane, "filament_gone")
+            self.logger.info(f"CFS {lane.name}: neither the box nor the toolhead sensor sees its "
+                             f"filament, so it is no longer marked as loaded. If a piece is left "
+                             f"in the tube, pull it out before the next load")
+            self.reset_box_mode()
+            self.afc.save_vars()
+
+    @staticmethod
+    def _toolhead_sensor_shows_empty(lane: AFCLane) -> bool:
+        """
+        Whether the toolhead sensor is one that can tell there is no filament, and says so. A
+        missing, virtual or disabled sensor can't, nor can a buffer used as the sensor or a
+        motion sensor without a switch, which only sees moving filament.
+
+        :param lane: lane to act on
+        :return bool: True if there is no filament at the toolhead sensor
+        """
+        extruder = lane.extruder_obj
+        return bool(lane.tail_sensor_usable()
+                    and (extruder.tool_start is not None
+                         or hasattr(extruder.fila_tool_start, "runout_buttun_state"))
+                    and not lane.get_toolhead_pre_sensor_state())
 
     def _mirror_connections(self, mask: int) -> None:
         """
