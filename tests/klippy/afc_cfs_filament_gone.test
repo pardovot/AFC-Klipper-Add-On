@@ -1,0 +1,57 @@
+# Filament pulled out by hand outside a print: once neither the hub path nor the toolhead
+# sensor sees it, the lane is marked unloaded and the box goes idle, so the runout light
+# clears and the next load works. One sensor alone, a disabled toolhead sensor or a pause
+# leaves the lane loaded.
+DICTIONARY stm32h723.dict
+CONFIG afc_cfs_filament_gone.cfg
+
+PREP
+REACTOR_PAUSE DELAY=1
+G28
+SET_ATTR OBJECT=extruder ATTR=heater.min_extrude_temp VALUE=-50.0
+SET_ATTR OBJECT="AFC_lane lane1" ATTR=extruder_temp VALUE=1.0
+
+TOOL_LOAD LANE=lane1
+ASSERT TEST="{ printer['AFC_extruder extruder'].lane_loaded == 'lane1' }"
+
+# Only the toolhead sensor is clear
+CFS_SIM TOOLHEAD=0
+REACTOR_PAUSE DELAY=6
+ASSERT TEST="{ printer['AFC_extruder extruder'].lane_loaded == 'lane1' }"
+
+# Only the hub path is clear, like a tail
+CFS_SIM TOOLHEAD=1 CONNECTED=0
+REACTOR_PAUSE DELAY=6
+ASSERT TEST="{ printer['AFC_extruder extruder'].lane_loaded == 'lane1' }"
+
+# Both clear, during a pause and with the toolhead sensor disabled
+SET_ATTR OBJECT=print_stats ATTR=state VALUE="'paused'"
+CFS_SIM TOOLHEAD=0
+REACTOR_PAUSE DELAY=6
+ASSERT TEST="{ printer['AFC_extruder extruder'].lane_loaded == 'lane1' }"
+SET_ATTR OBJECT="AFC_extruder extruder" ATTR=fila_tool_start.runout_helper.sensor_enabled VALUE=False
+SET_ATTR OBJECT=print_stats ATTR=state VALUE="'standby'"
+REACTOR_PAUSE DELAY=6
+ASSERT TEST="{ printer['AFC_extruder extruder'].lane_loaded == 'lane1' }"
+
+# The slot ran empty and got its spool back: the box is red and in print mode
+CFS_SIM SLOTS=2
+REACTOR_PAUSE DELAY=1
+CFS_SIM SLOTS=3
+REACTOR_PAUSE DELAY=1
+ASSERT TEST="{ printer['cfs_box_sim'].mode == 'print' }"
+SET_ATTR OBJECT="AFC_extruder extruder" ATTR=fila_tool_start.runout_helper.sensor_enabled VALUE=True
+REACTOR_PAUSE DELAY=6
+ASSERT TEST="{ printer['AFC_extruder extruder'].lane_loaded == none }"
+ASSERT TEST="{ not printer['AFC_lane lane1'].tool_loaded }"
+ASSERT TEST="{ printer['cfs_box_sim'].mode == 'idle' }"
+ASSERT TEST="{ not printer['pause_resume'].is_paused }"
+ASSERT TEST="{ not printer['AFC'].error_state }"
+
+CHANGE_TOOL LANE=lane1
+ASSERT TEST="{ printer['AFC_extruder extruder'].lane_loaded == 'lane1' }"
+ASSERT TEST="{ '11:0100' not in printer['cfs_box_sim'].frames }"
+ASSERT TEST="{ not printer['AFC'].error_state }"
+REACTOR_PAUSE DELAY=6
+ASSERT TEST="{ printer['AFC_extruder extruder'].lane_loaded == 'lane1' }"
+EXPECT_LOG no longer marked as loaded
