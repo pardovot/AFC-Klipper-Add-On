@@ -2561,6 +2561,18 @@ class TestAfcCFSReadMeasuringWheel:
 
 
 class TestAfcCFSReadBoxStatus:
+    @pytest.mark.parametrize("event", [0x01, 0x02, 0x03])
+    def test_spool_event_keeps_the_last_readings(self, event):
+        unit, _ = unit_with()
+        unit.box.reply(P.GET_BOX_STATE,
+                       frame(P.GET_BOX_STATE, bytes.fromhex("1b2b0002")),
+                       frame(P.GET_BOX_STATE, bytes([event, 0, 0, 0]), status=P.ST_UPDATE_STATE))
+        unit.read_box_status()
+        assert unit.read_box_status() == P.ST_UPDATE_STATE
+        assert unit.box_status == P.ST_UPDATE_STATE
+        assert (unit.temperature, unit.humidity) == (27, 43)
+        assert unit.box_mode == P.BOX_STATE_PRINT_LOCKED
+
     def test_reads_status(self):
         unit, _ = unit_with()
         unit.online = True

@@ -1906,13 +1906,16 @@ class afcCFS(afcUnit):
 
     def read_box_status(self) -> Optional[int]:
         """
-        Read the box's latched status, temperature and humidity.
+        Read the box's latched status, temperature and humidity. A reply that reports a spool
+        inserted, removed or preloaded has an event code in place of the readings and the mode.
 
         :return Optional[int]: status byte, or None
         """
         reply = self.request(P.GET_BOX_STATE)
         if reply is not None:
             self.box_status = reply.status
+            if reply.status == P.ST_UPDATE_STATE:
+                return reply.status
             if len(reply.data) >= 2:
                 self.temperature = reply.data[0]
                 self.humidity = reply.data[1]
