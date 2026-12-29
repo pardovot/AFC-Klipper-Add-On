@@ -232,8 +232,8 @@ KEEPALIVE_INTERVAL = 30.0
 # extruder gears.
 TOOLHEAD_SENSOR_CHECK_INTERVAL = 0.01
 
-# After a runout, stock idles the box and turns auto preload back on this long after the hub
-# path sensor stops seeing the tail (measured in captures of the stock firmware).
+# After a runout, stock idles the box this long after the hub path sensor stops seeing the tail
+# (measured in captures of the stock firmware).
 RUNOUT_REARM_DELAY = 67.0
 
 # Outside a print, a loaded lane that neither the hub path nor the toolhead sensor has seen for
@@ -2204,9 +2204,11 @@ class afcCFS(afcUnit):
 
     def _rearm_after_runout(self, now: float) -> None:
         """
-        Once the tail of a slot that ran out has left the box: idle, tightening off and auto
-        preload on, like stock, so a spool put back in that slot is drawn in for the refill.
-        A box in print mode ignores a new spool.
+        Once the tail of a slot that ran out has left the box: idle and tightening off, so a
+        spool put back in that slot is drawn in for the refill. A box in print mode ignores a
+        new spool. With auto preload on, as stock has it, the box would also feed the new
+        filament far up the tube, into the tail that is still there. With it off, the filament
+        stops at the hub path sensor.
 
         :param now: reactor time
         """
@@ -2229,9 +2231,9 @@ class afcCFS(afcUnit):
         self._tail_rearmed = True
         self.set_box_mode(P.MODE_IDLE)
         self.tighten_up(False)
-        self.pre_loading(P.PRELOAD_OPEN)
+        self.pre_loading(P.PRELOAD_CLOSE)
         self._lane_trace(lane, "runout_rearm")
-        self.logger.debug(f"CFS {lane.name}: tail has left the box, auto preload on")
+        self.logger.debug(f"CFS {lane.name}: tail has left the box, ready for a refill")
 
     def _unload_missing_filament(self, connected: int, now: float, *, gcmd: AFCGcmd) -> None:
         """

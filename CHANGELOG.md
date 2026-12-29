@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - CFS: a lane whose filament was extruded or pulled out by hand outside a print stayed marked as loaded, so the slot stayed red, a new spool was ignored and the next print ran without filament. It is now marked unloaded once neither the box nor the toolhead sensor sees filament.
 - CFS: the box temperature showed 1 to 3C for a moment when a spool was inserted or removed.
+- CFS: a spool put back in the empty slot during a print was fed up the tube into the tail still being printed. It now stops in the box until the tail is used up.
 
 ## [12-28-2026]
 ### Added

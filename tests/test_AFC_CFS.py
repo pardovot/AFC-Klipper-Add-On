@@ -3558,9 +3558,9 @@ class TestAfcCFSRearmAfterRunout:
         assert unit._tail_rearmed is True
         assert unit.box.keys() == [(1, P.SET_BOX_MODE, b"\x00\x01"),
                                    (1, P.TIGHTEN_UP_ENABLE, b"\x00"),
-                                   (1, P.SET_PRE_LOADING, b"\x0f\x01")]
+                                   (1, P.SET_PRE_LOADING, b"\x0f\x00")]
         assert unit.trace.events == [("runout_rearm", {"lane": "lane1", "slot": "A"})]
-        assert msgs(unit) == [("debug", "CFS lane1: tail has left the box, auto preload on")]
+        assert msgs(unit) == [("debug", "CFS lane1: tail has left the box, ready for a refill")]
 
 
 class TestAfcCFSMirrorConnections:
