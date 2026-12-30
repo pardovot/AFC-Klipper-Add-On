@@ -237,6 +237,10 @@ TOOLHEAD_SENSOR_CHECK_INTERVAL = 0.01
 # After a runout, stock idles the box this long after the hub path sensor stops seeing the tail
 # (measured in captures of the stock firmware).
 RUNOUT_REARM_DELAY = 67.0
+# Stock's `G0 E30 F600` once the tail has left the toolhead sensor. It moves the end of the tail
+# out of the extruder gears, so the new filament doesn't run into it there.
+TAIL_PUSH_LENGTH = 30.0
+TAIL_PUSH_SPEED = 600.0  # mm/min
 
 # Outside a print, a loaded lane that neither the hub path nor the toolhead sensor has seen for
 # this many seconds is marked unloaded. Longer than a sensor bounce or a sensor still reporting
@@ -1480,6 +1484,8 @@ class afcCFS(afcUnit):
         # box has been readied for a spool put back in
         self._tail_clear_since: Optional[float] = None
         self._tail_rearmed = False
+        # True from a tail leaving the toolhead sensor until its end is pushed out of the gears
+        self.tail_in_gears = False
         # Per loaded lane: since when no sensor sees its filament, see _unload_missing_filament
         self._filament_gone_since: Dict[str, float] = {}
         self._operation_depth = 0
@@ -2580,8 +2586,8 @@ class afcCFS(afcUnit):
     def handle_tail_end(self, lane: AFCLane, gcmd: AFCGcmd) -> bool:
         """
         The tail of a slot that ran out is used up. If a spool went back in that slot, pause,
-        load it and resume. The bit of tail left in the extruder is pushed out by the new
-        filament, so nothing is cut or unloaded. With no filament to go on with, mark the lane
+        load it and resume. Nothing is cut or unloaded, the next load pushes the end of the tail
+        out of the extruder gears first. With no filament to go on with, mark the lane
         unloaded and pause, so the next load doesn't ask the box to reel back an empty slot.
 
         :param lane: lane loaded in the toolhead
@@ -2590,6 +2596,7 @@ class afcCFS(afcUnit):
         """
         target = self._refill_target(lane)
         self._lane_trace(lane, "refill", target=target.name if target is not None else None)
+        self.tail_in_gears = True
         if (target is not None
             and target is not lane):
             return False
@@ -2612,6 +2619,23 @@ class afcCFS(afcUnit):
             self.afc.restore_pos(gcmd=gcmd)
             self.afc.error.pause_resume.send_resume_command()
         return True
+
+    def _push_tail_out(self, lane: AFCLane) -> None:
+        """
+        After a runout, push the end of the tail out of the extruder gears before new filament
+        comes. The tail may be from another box on the same toolhead.
+
+        :param lane: lane about to be loaded
+        """
+        units = [unit for unit in self.afc.units.values()
+                 if isinstance(unit, afcCFS) and unit.tail_in_gears]
+        if not units:
+            return
+        self._lane_trace(lane, "tail_push", length=TAIL_PUSH_LENGTH)
+        self.logger.debug(f"CFS {lane.name}: pushing the old tail out of the extruder gears")
+        self._e_move(TAIL_PUSH_LENGTH, TAIL_PUSH_SPEED, "tail push")
+        for unit in units:
+            unit.tail_in_gears = False
 
     def keeps_tail_loaded(self, lane: AFCLane) -> bool:
         """
@@ -2908,6 +2932,7 @@ class afcCFS(afcUnit):
             and self.afc.park_cmd):
             self.afc.run_script(
                 f"{self.afc.park_cmd} EXTRUDER={lane.extruder_obj.name}", gcmd=gcmd)
+        self._push_tail_out(lane)
 
         attempts_used = 0
         detail = ""

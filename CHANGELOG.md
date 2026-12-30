@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - CFS: the print went on without filament when the box stopped feeding because the buffer didn't get full (0x51). It now pauses, and a resume resets the box, as after a stuck spool.
+- CFS: after a runout the new filament ran into the end of the old one still in the extruder. The old end is now pushed 30 mm further first, as the stock firmware does.
 
 ## [12-29-2026]
 ### Fixed

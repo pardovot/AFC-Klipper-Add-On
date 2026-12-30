@@ -4128,6 +4128,7 @@ class TestAfcCFSHandleTailEnd:
         unit, lane, _ = self._unit(mask=0b0001, runout_lane="lane2")
         gcmd = MagicMock()
         assert unit.handle_tail_end(lane, gcmd=gcmd) is True
+        assert unit.tail_in_gears is True
         pause_resume = unit.afc.error.pause_resume
         assert pause_resume.send_pause_command.call_count == 1
         assert unit.afc.save_pos.call_count == 1
@@ -4145,6 +4146,7 @@ class TestAfcCFSHandleTailEnd:
     def test_runout_lane_is_left_to_afc(self):
         unit, lane, _ = self._unit(runout_lane="lane2")
         assert unit.handle_tail_end(lane, gcmd=MagicMock()) is False
+        assert unit.tail_in_gears is True
         assert lane.tail_pending is True                    # AFC skips the unload on it
         assert not lane.set_tool_unloaded.called
         assert not unit.afc.CHANGE_TOOL.called
@@ -4162,6 +4164,7 @@ class TestAfcCFSHandleTailEnd:
         gcmd = MagicMock()
         unit.afc.error.AFC_error = Recorder()
         assert unit.handle_tail_end(lane, gcmd=gcmd) is True
+        assert unit.tail_in_gears is True
         assert lane.set_tool_unloaded.calls == [((), {"normal_toolchange": True, "gcmd": gcmd})]
         assert lane._load_state is False
         assert unit.afc.save_vars.call_count == 1
@@ -4685,6 +4688,44 @@ class TestAfcCFSCmdToolLoad:
         unit.cmd_AFC_CFS_TOOL_LOAD(lane, cmd)
         assert unit.afc.run_script.calls == [
             (("AFC_CFS_PARK EXTRUDER=extruder",), {"gcmd": cmd})]
+
+    def test_pushes_a_finished_tail_out_before_the_box_feeds(self):
+        unit, lane = self._unit()
+        unit.afc.units = {"CFS_1": unit}
+        unit.afc.park = True
+        unit.afc.park_cmd = "AFC_CFS_PARK"
+        steps = []
+        unit.afc.run_script = lambda script, gcmd: steps.append(script)
+        unit.afc.move_e_pos = lambda distance, speed, label, wait_tool: steps.append(
+            (distance, speed, label))
+        attempt = unit._load_attempt
+        unit._load_attempt = lambda *args: steps.append("feed") or attempt(*args)
+        unit.tail_in_gears = True
+        unit.cmd_AFC_CFS_TOOL_LOAD(lane, gcmd())
+        assert steps == ["AFC_CFS_PARK EXTRUDER=extruder", (30.0, 10.0, "CFS tail push"), "feed",
+                         (45.0, 10.0, "CFS tool_stn")]
+        assert unit.tail_in_gears is False
+        assert ("tail_push", {"lane": "lane1", "slot": "A", "length": 30.0}) in unit.trace.events
+
+    def test_pushes_out_the_tail_of_another_box(self):
+        unit, lane = self._unit()
+        other, _ = unit_with(name="CFS_2")
+        other.tail_in_gears = True
+        unit.afc.units = {"CFS_1": unit, "CFS_2": other}
+        unit.cmd_AFC_CFS_TOOL_LOAD(lane, gcmd())
+        assert [call[0] for call in unit.afc.move_e_pos.calls] == [
+            (30.0, 10.0, "CFS tail push"), (45.0, 10.0, "CFS tool_stn")]
+        assert other.tail_in_gears is False
+
+    def test_a_refused_load_keeps_the_tail_for_the_next_one(self):
+        unit, lane = self._unit()
+        unit.afc.units = {"CFS_1": unit}
+        unit.box._queues.clear()
+        unit.box.reply(P.GET_FILAMENT_SENSOR_STATE, frame(P.GET_FILAMENT_SENSOR_STATE, b"\x00"))
+        unit.tail_in_gears = True
+        unit.cmd_AFC_CFS_TOOL_LOAD(lane, gcmd())
+        assert not unit.afc.move_e_pos.called
+        assert unit.tail_in_gears is True
 
     def test_park_on_without_a_macro(self):
         unit, lane = self._unit()
