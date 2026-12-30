@@ -4237,6 +4237,66 @@ class TestAfcCFSCheckTailEndMissed:
         assert unit._check_tail_end_missed.calls == [((500.0,), {"gcmd": "callback"})]
 
 
+class TestAfcCFSFindIdleTail:
+    def _unit(self, present=False, hub=False):
+        unit, (lane,) = unit_with()
+        unit.finish_tail_on_runout = True
+        unit.afc.function.in_print.return_value = False
+        unit.afc.next_lane_load = None
+        lane._afc_prep_done = True
+        lane.tail_pending = False
+        lane.tool_loaded = True
+        lane.extruder_obj.lane_loaded = "lane1"
+        lane.prep_state = present
+        lane._load_state = hub
+        lane.tail_sensor_usable = Recorder(result=True)
+        lane.get_toolhead_pre_sensor_state = Recorder(result=True)
+        lane._start_runout = Recorder()
+        return unit, lane
+
+    @pytest.mark.parametrize("present, hub", [(False, False), (False, True), (True, False)],
+                             ids=["both empty", "cut before the slot", "new spool in the slot"])
+    def test_tail_found(self, present, hub):
+        unit, lane = self._unit(present, hub)
+        gcmd = MagicMock()
+        unit._find_idle_tail(gcmd=gcmd)
+        assert lane._start_runout.calls == [((), {"gcmd": gcmd})]
+        assert unit.trace.events == [("tail_found", {"lane": "lane1", "slot": "A",
+                                                     "present": present, "hub": hub})]
+
+    @pytest.mark.parametrize("change", [
+        lambda unit, lane: setattr(unit.afc.function.in_print, "return_value", True),
+        lambda unit, lane: setattr(unit.afc, "next_lane_load", "lane1"),
+        lambda unit, lane: setattr(unit, "finish_tail_on_runout", False),
+        lambda unit, lane: setattr(lane, "tail_pending", True),
+        lambda unit, lane: setattr(lane, "_afc_prep_done", False),
+        lambda unit, lane: setattr(lane, "tool_loaded", False),
+        lambda unit, lane: setattr(lane.extruder_obj, "lane_loaded", "lane2"),
+        lambda unit, lane: (setattr(lane, "prep_state", True), setattr(lane, "_load_state", True)),
+        lambda unit, lane: setattr(lane, "tail_sensor_usable", Recorder(result=False)),
+        lambda unit, lane: setattr(lane, "get_toolhead_pre_sensor_state", Recorder(result=False)),
+    ], ids=["print", "loading", "tail option off", "known tail", "before PREP", "not loaded",
+            "another lane in the toolhead", "spool feeding", "sensor can't tell",
+            "nothing in the toolhead"])
+    def test_no_tail(self, change):
+        unit, lane = self._unit()
+        change(unit, lane)
+        unit._find_idle_tail(gcmd=MagicMock())
+        assert not lane._start_runout.called
+        assert unit.trace.events == []
+
+    def test_poll_looks_once_two_readings_agree(self):
+        unit, _ = self._unit()
+        unit.online = True
+        unit._find_idle_tail = Recorder()
+        unit.read_connected_mask = lambda: 0
+        unit._connection_reading = None
+        unit._poll(500.0)
+        assert not unit._find_idle_tail.called
+        unit._poll(501.0)
+        assert unit._find_idle_tail.calls == [((), {"gcmd": "callback"})]
+
+
 class TestAfcCFSKeepsTailLoaded:
     @pytest.mark.parametrize("next_lane, keeps", [(None, True), ("lane1", True),
                                                   ("lane2", False)])

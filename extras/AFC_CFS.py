@@ -2080,7 +2080,8 @@ class afcCFS(afcUnit):
             if not self.bus.operation_active:
                 connected = self.read_connected_mask()
                 if connected is not None:
-                    self._mirror_connections(connected)
+                    if self._mirror_connections(connected):
+                        self._find_idle_tail(gcmd="callback")
                     self._unload_missing_filament(connected, eventtime, gcmd="callback")
                 self._rearm_after_runout(eventtime)
             if not self.bus.operation_active:
@@ -2310,19 +2311,46 @@ class afcCFS(afcUnit):
                          or hasattr(extruder.fila_tool_start, "runout_buttun_state"))
                     and not lane.get_toolhead_pre_sensor_state())
 
-    def _mirror_connections(self, mask: int) -> None:
+    def _mirror_connections(self, mask: int) -> bool:
         """
         Set each lane's load sensor from the connection sensors once two polls in a row agree,
         so a single noisy reading can't change what AFC's virtual hub reports. Loads and
         unloads set the load sensor themselves as they finish.
 
         :param mask: connection bitmask
+        :return bool: True once two polls agree
         """
         if mask != self._connection_reading:
             self._connection_reading = mask
-            return
+            return False
         for lane in self.lanes.values():
             lane._load_state = bool(mask & P.slot_bit(lane.index))
+        return True
+
+    def _find_idle_tail(self, *, gcmd: AFCGcmd) -> None:
+        """
+        Outside a print, take filament in the toolhead as a tail when its slot or hub path is
+        empty. A runout during a print does this itself, but a restart forgets it and a spool
+        taken out between prints isn't a runout. The next print would then only pause at the end
+        of that filament, without a refill or a change to the runout lane.
+
+        :param gcmd: command context passed on to AFC's runout handling
+        """
+        if (self.afc.function.in_print()
+            or self.afc.next_lane_load is not None
+            or not self.finish_tail_on_runout):
+            return
+        for lane in self.lanes.values():
+            if (lane.tail_pending
+                or not lane._afc_prep_done
+                or not lane.tool_loaded
+                or lane.extruder_obj.lane_loaded != lane.name
+                or (lane.prep_state and lane._load_state)
+                or not lane.tail_sensor_usable()
+                or not lane.get_toolhead_pre_sensor_state()):
+                continue
+            self._lane_trace(lane, "tail_found", present=lane.prep_state, hub=lane._load_state)
+            lane._start_runout(gcmd=gcmd)
 
     # AFC unit hooks
 

@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - CFS: after a runout the new filament ran into the end of the old one still in the extruder. The old end is now pushed 30 mm further first, as the stock firmware does.
 - CFS: after a Klipper restart with a lane loaded in the toolhead, its runout was ignored and the print went on without filament. The lane now gets its loaded status back.
 - CFS: the print now pauses when the toolhead sensor has been empty for 5 s at the end of a tail and no refill or lane change has started.
+- CFS: filament left in the toolhead without a spool behind it was only known as a tail until a restart, and not at all when the spool was taken out between prints. The next print then paused at its end instead of refilling or changing to the runout lane.
 
 ## [12-29-2026]
 ### Fixed
