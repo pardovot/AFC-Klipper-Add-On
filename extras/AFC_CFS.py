@@ -246,6 +246,10 @@ TAIL_PUSH_SPEED = 600.0  # mm/min
 # this many seconds is marked unloaded. Longer than a sensor bounce or a sensor still reporting
 # its first state after a restart.
 FILAMENT_GONE_DELAY = 5.0
+# While a tail is printed, the print is paused when the toolhead sensor has been empty for this
+# many seconds and no refill or lane change has started. Longer than the 3 s for which Klipper
+# may hold back a runout event.
+TAIL_END_MISSED_DELAY = 5.0
 
 # Slot bits, physical left-to-right. AFC lane index 1..4 maps to A..D.
 SLOT_BITS = (0x01, 0x02, 0x04, 0x08)
@@ -1488,6 +1492,8 @@ class afcCFS(afcUnit):
         self.tail_in_gears = False
         # Per loaded lane: since when no sensor sees its filament, see _unload_missing_filament
         self._filament_gone_since: Dict[str, float] = {}
+        # While a tail is printed: since when the toolhead sensor is empty
+        self._tail_end_since: Optional[float] = None
         self._operation_depth = 0
         self._quiet_requests = False
         self._poll_timer = None
@@ -2057,6 +2063,7 @@ class afcCFS(afcUnit):
         try:
             interval = (self.heartbeat_interval_printing if self.afc.function.is_printing()
                         else self.heartbeat_interval)
+            self._check_tail_end_missed(eventtime, gcmd="callback")
             # Each request can wait, and a box sequence may start meanwhile: stop then
             if eventtime - self._last_heartbeat >= interval:
                 self._last_heartbeat = eventtime
@@ -2619,6 +2626,38 @@ class afcCFS(afcUnit):
             self.afc.restore_pos(gcmd=gcmd)
             self.afc.error.pause_resume.send_resume_command()
         return True
+
+    def _check_tail_end_missed(self, now: float, *, gcmd: AFCGcmd) -> None:
+        """
+        Pause a print that goes on after its tail is used up. The toolhead sensor reports the end
+        of the tail once, and AFC drops that report when the lane or the printer isn't in the
+        state it expects, so the print would run on without filament.
+
+        :param now: reactor time
+        :param gcmd: command context the led macros and the pause are run through
+        """
+        lane = self.lanes.get(self.afc.current)
+        if (lane is None
+            or not lane.tail_pending
+            or self.afc.in_toolchange
+            or not self.afc.function.is_printing()
+            or not self._toolhead_sensor_shows_empty(lane)):
+            self._tail_end_since = None
+            return
+        if self._tail_end_since is None:
+            self._tail_end_since = now
+            return
+        if now - self._tail_end_since < TAIL_END_MISSED_DELAY:
+            return
+        self._tail_end_since = None
+        self._lane_trace(lane, "tail_end_missed", status=lane.status)
+        self.tail_in_gears = True
+        lane.set_tool_unloaded(normal_toolchange=True, gcmd=gcmd)
+        lane._load_state = False
+        self.afc.save_vars()
+        msg = (f"CFS {lane.name}: the toolhead sensor is empty but no refill or lane change "
+               f"started. Load a lane with its T command, then resume")
+        self.afc.error.AFC_error(msg, pause=True, gcmd=gcmd)
 
     def _push_tail_out(self, lane: AFCLane) -> None:
         """

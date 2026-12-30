@@ -4176,6 +4176,67 @@ class TestAfcCFSHandleTailEnd:
         assert unit.trace.events == [("refill", {"lane": "lane1", "slot": "A", "target": None})]
 
 
+class TestAfcCFSCheckTailEndMissed:
+    MSG = ("CFS lane1: the toolhead sensor is empty but no refill or lane change started. "
+           "Load a lane with its T command, then resume")
+
+    def _unit(self):
+        unit, (lane,) = unit_with()
+        unit.afc.current = "lane1"
+        unit.afc.in_toolchange = False
+        unit.afc.function.is_printing.return_value = True
+        unit.afc.error.AFC_error = Recorder()
+        unit.afc.save_vars.reset_mock()
+        unit._toolhead_sensor_shows_empty = Recorder(result=True)
+        lane.tail_pending = True
+        lane._load_state = True
+        lane.status = AFCLaneState.NONE
+        lane.set_tool_unloaded = Recorder()
+        return unit, lane
+
+    def test_pauses_and_marks_the_lane_unloaded(self):
+        unit, lane = self._unit()
+        gcmd = MagicMock()
+        unit._check_tail_end_missed(500.0, gcmd=gcmd)
+        unit._check_tail_end_missed(504.9, gcmd=gcmd)
+        assert not unit.afc.error.AFC_error.called
+        assert not lane.set_tool_unloaded.called
+        unit._check_tail_end_missed(505.0, gcmd=gcmd)
+        assert unit.afc.error.AFC_error.calls == [((self.MSG,), {"pause": True, "gcmd": gcmd})]
+        assert lane.set_tool_unloaded.calls == [((), {"normal_toolchange": True, "gcmd": gcmd})]
+        assert lane._load_state is False
+        assert unit.tail_in_gears is True
+        assert unit.afc.save_vars.call_count == 1
+        assert unit._tail_end_since is None
+        assert unit.trace.events == [("tail_end_missed", {"lane": "lane1", "slot": "A",
+                                                          "status": "None"})]
+
+    @pytest.mark.parametrize("change", [
+        lambda unit, lane: setattr(unit.afc, "current", None),
+        lambda unit, lane: setattr(unit.afc, "current", "lane9"),
+        lambda unit, lane: setattr(lane, "tail_pending", False),
+        lambda unit, lane: setattr(unit.afc, "in_toolchange", True),
+        lambda unit, lane: setattr(unit.afc.function.is_printing, "return_value", False),
+        lambda unit, lane: setattr(unit, "_toolhead_sensor_shows_empty", Recorder(result=False)),
+    ], ids=["no lane", "lane of another unit", "no tail", "tool change", "not printing",
+            "filament at the sensor"])
+    def test_nothing_missed(self, change):
+        unit, lane = self._unit()
+        unit._check_tail_end_missed(500.0, gcmd=MagicMock())
+        change(unit, lane)
+        unit._check_tail_end_missed(505.0, gcmd=MagicMock())
+        assert unit._tail_end_since is None
+        assert not unit.afc.error.AFC_error.called
+        assert not lane.set_tool_unloaded.called
+
+    def test_runs_in_the_poll(self):
+        unit, _ = self._unit()
+        unit.online = True
+        unit._check_tail_end_missed = Recorder()
+        unit._poll(500.0)
+        assert unit._check_tail_end_missed.calls == [((500.0,), {"gcmd": "callback"})]
+
+
 class TestAfcCFSKeepsTailLoaded:
     @pytest.mark.parametrize("next_lane, keeps", [(None, True), ("lane1", True),
                                                   ("lane2", False)])
