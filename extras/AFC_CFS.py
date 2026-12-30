@@ -2620,10 +2620,11 @@ class afcCFS(afcUnit):
 
     def handle_tail_end(self, lane: AFCLane, gcmd: AFCGcmd) -> bool:
         """
-        The tail of a slot that ran out is used up. If a spool went back in that slot, pause,
-        load it and resume. Nothing is cut or unloaded, the next load pushes the end of the tail
-        out of the extruder gears first. With no filament to go on with, mark the lane
-        unloaded and pause, so the next load doesn't ask the box to reel back an empty slot.
+        The tail of a slot that ran out is used up. If a spool went back in that slot, or its
+        runout lane has filament, pause, load that and resume. Nothing is cut or unloaded, the
+        next load pushes the end of the tail out of the extruder gears first. With no filament to
+        go on with, mark the lane unloaded and pause, so the next load doesn't ask the box to reel
+        back an empty slot.
 
         :param lane: lane loaded in the toolhead
         :param gcmd: command context this runout was triggered through
@@ -2633,27 +2634,135 @@ class afcCFS(afcUnit):
         self._lane_trace(lane, "refill", target=target.name if target is not None else None)
         self.tail_in_gears = True
         if (target is not None
-            and target is not lane):
+            and (not isinstance(target.unit_obj, afcCFS)
+                 or target.extruder_obj is not lane.extruder_obj)):
             return False
         slot = P.slot_letter(lane.index)
-        if target is not None:
-            self.afc.error.pause_resume.send_pause_command()
-            self.afc.save_pos()
-        lane.set_tool_unloaded(normal_toolchange=True, gcmd=gcmd)
-        lane._load_state = False
-        self.afc.save_vars()
         if target is None:
+            self._mark_tail_unloaded(lane, gcmd=gcmd)
             msg = (f"CFS {lane.name}: slot {slot} ran out and no runout lane has filament. "
                    f"Put a spool in, load it with its T command, then resume")
             self.afc.error.AFC_error(msg, pause=True, gcmd=gcmd)
             return True
-        self.logger.info(f"CFS {lane.name}: tail from slot {slot} used up, loading the new "
-                         f"spool in it")
-        self.afc.CHANGE_TOOL(lane, restore_pos=False, gcmd=gcmd)
-        if not self.afc.error_state:
-            self.afc.restore_pos(gcmd=gcmd)
-            self.afc.error.pause_resume.send_resume_command()
+        self.logger.info(f"CFS {lane.name}: tail from slot {slot} used up, loading "
+                         + ("the new spool in it" if target is lane else target.name))
+        temperature = self._runout_temperature(lane, target)
+        self.afc.error.pause_resume.send_pause_command()
+        self.afc.save_pos()
+        self._mark_tail_unloaded(lane, gcmd=gcmd)
+        if target is not lane:
+            self.afc.LANE_UNLOAD(lane, gcmd=gcmd)
+        self._change_at_temperature(target, temperature, gcmd=gcmd)
+        if self.afc.error_state:
+            return True
+        if target is not lane:
+            self._swap_mapping(lane, target, gcmd=gcmd)
+            if self.afc.error_state:
+                return True
+        self.afc.restore_pos(gcmd=gcmd)
+        self.afc.error.pause_resume.send_resume_command()
+        if target is not lane:
+            self.lane_not_ready(lane, gcmd=gcmd)
         return True
+
+    def _mark_tail_unloaded(self, lane: AFCLane, *, gcmd: AFCGcmd) -> None:
+        """
+        Mark a lane whose tail is used up as unloaded.
+
+        :param lane: lane that ran out
+        :param gcmd: command context the led macros are run through
+        """
+        lane.set_tool_unloaded(normal_toolchange=True, gcmd=gcmd)
+        lane._load_state = False
+        self.afc.save_vars()
+
+    def _runout_temperature(self, lane: AFCLane, target: AFCLane) -> float:
+        """
+        Nozzle temperature a print goes on with after a runout. That is the one it has, unless
+        both lanes have a temperature, from the sliced file or else set on the lane, and they
+        differ.
+
+        :param lane: lane that ran out
+        :param target: lane to go on with
+        :return float: temperature in C
+        """
+        printing = lane.extruder_obj.toolhead_extruder.get_heater().target_temp
+        if target is lane:
+            return printing
+        for old, new in ((self._sliced_temperature(lane), self._sliced_temperature(target)),
+                         (lane.extruder_temp, target.extruder_temp)):
+            if old and new:
+                return printing if old == new else float(new)
+        return printing
+
+    def _sliced_index(self, lane: AFCLane) -> Optional[int]:
+        """
+        Position of a lane in the sliced file's tool temperatures.
+
+        :param lane: lane to look up
+        :return Optional[int]: index, or None if the file has no temperature for its T command
+        """
+        tool = str(lane.current_map)
+        if (not tool.startswith("T")
+            or not tool[1:].isdigit()
+            or int(tool[1:]) >= len(self.afc.print_tool_temperatures)):
+            return None
+        return int(tool[1:])
+
+    def _sliced_temperature(self, lane: AFCLane) -> Optional[float]:
+        """
+        :param lane: lane to look up
+        :return Optional[float]: the lane's temperature in the sliced file, or None
+        """
+        index = self._sliced_index(lane)
+        return None if index is None else self.afc.print_tool_temperatures[index]
+
+    def _change_at_temperature(self, target: AFCLane, temperature: float, *,
+                               gcmd: AFCGcmd) -> None:
+        """
+        Load a lane during a runout and leave the nozzle at a given temperature. AFC heats a
+        paused print to the lane's own temperature, or its material's, so the lane gets the
+        wanted one for the load. The nozzle parks first, so it doesn't ooze on the print while it
+        heats, and stays hot enough for the old filament until that is purged.
+
+        :param target: lane to load
+        :param temperature: temperature to go on with
+        :param gcmd: command context for the macros and the load
+        """
+        heater = target.extruder_obj.toolhead_extruder.get_heater()
+        own_temperature = target.extruder_temp
+        target.extruder_temp = max(heater.target_temp, temperature)
+        try:
+            self.afc.move_z_pos(self.afc.gcode_move.last_position[2] + self.afc.z_hop,
+                                "CFS runout lift", wait_moves=True)
+            self._park(target, gcmd=gcmd)
+            self.afc.CHANGE_TOOL(target, restore_pos=False, gcmd=gcmd)
+        finally:
+            target.extruder_temp = own_temperature
+            self.afc.save_vars()
+            self.printer.lookup_object("heaters").set_temperature(heater, temperature)
+
+    def _swap_mapping(self, lane: AFCLane, target: AFCLane, *, gcmd: AFCGcmd) -> None:
+        """
+        Give the runout lane the T command of the lane that ran out, and the other way round. The
+        sliced temperatures move along, so each lane keeps its own.
+
+        :param lane: lane that ran out
+        :param target: lane the print goes on with
+        :param gcmd: command context for the swap
+        """
+        old, new = self._sliced_index(lane), self._sliced_index(target)
+        try:
+            self.afc.run_script(f"AFC_SWAP_MAPPING FROM={lane.name} TO={target.name}", gcmd=gcmd)
+        except self.printer.command_error as e:
+            self.afc.error.AFC_error(f"CFS {lane.name}: can't swap its T command with "
+                                     f"{target.name}: {e}", pause=True, gcmd=gcmd)
+            return
+        if (old is not None
+            and new is not None):
+            temperatures = list(self.afc.print_tool_temperatures)
+            temperatures[old], temperatures[new] = temperatures[new], temperatures[old]
+            self.afc.print_tool_temperatures = temperatures
 
     def _check_tail_end_missed(self, now: float, *, gcmd: AFCGcmd) -> None:
         """
@@ -2958,6 +3067,18 @@ class afcCFS(afcUnit):
         self.afc.save_vars()
         return True
 
+    def _park(self, lane: AFCLane, *, gcmd: AFCGcmd) -> None:
+        """
+        Run AFC's park macro, if it is enabled.
+
+        :param lane: lane to act on
+        :param gcmd: command context for the macro, if any
+        """
+        if (self.afc.park
+            and self.afc.park_cmd):
+            self.afc.run_script(
+                f"{self.afc.park_cmd} EXTRUDER={lane.extruder_obj.name}", gcmd=gcmd)
+
     def _tool_load(self, lane: AFCLane, load_to_gears: bool=False, *, gcmd: AFCGcmd) -> bool:
         """
         Load a lane to the toolhead sensor: checks, park, then load attempts the push to tool_stn,
@@ -2995,10 +3116,7 @@ class afcCFS(afcUnit):
             self._lane_fail(lane, f"no filament in slot {slot}", gcmd=gcmd)
             return False
 
-        if (self.afc.park
-            and self.afc.park_cmd):
-            self.afc.run_script(
-                f"{self.afc.park_cmd} EXTRUDER={lane.extruder_obj.name}", gcmd=gcmd)
+        self._park(lane, gcmd=gcmd)
         self._push_tail_out(lane)
 
         attempts_used = 0
@@ -3103,10 +3221,7 @@ class afcCFS(afcUnit):
         :param lane: lane to act on
         :param gcmd: command context the macros run through
         """
-        if (self.afc.park
-            and self.afc.park_cmd):
-            self.afc.run_script(
-                f"{self.afc.park_cmd} EXTRUDER={lane.extruder_obj.name}", gcmd=gcmd)
+        self._park(lane, gcmd=gcmd)
         if self.afc.form_tip:
             if self.afc.form_tip_cmd == "AFC":
                 self.printer.lookup_object("AFC_form_tip").tip_form()

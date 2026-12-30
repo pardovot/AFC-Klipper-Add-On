@@ -4118,10 +4118,18 @@ class TestAfcCFSHandleTailEnd:
         lane.tail_pending = True
         unit.box.on(P.GET_FILAMENT_SENSOR_STATE,
                     lambda req: frame(P.GET_FILAMENT_SENSOR_STATE, bytes([mask])))
-        for name in ("save_pos", "CHANGE_TOOL", "restore_pos"):
+        for name in ("save_pos", "CHANGE_TOOL", "restore_pos", "LANE_UNLOAD", "run_script"):
             setattr(unit.afc, name, Recorder())
         unit.afc.save_vars.reset_mock()
+        unit.afc.print_tool_temperatures = []
+        unit.afc.gcode_move.last_position = [10.0, 20.0, 5.0, 0.0]
+        unit.lane_not_ready = Recorder()
         lane.set_tool_unloaded = Recorder()
+        self.heater = SimpleNamespace(target_temp=240.0)
+        lane.extruder_obj.toolhead_extruder = SimpleNamespace(get_heater=lambda: self.heater)
+        lane2.extruder_obj = lane.extruder_obj
+        self.set_temperature = Recorder()
+        unit.printer._objects["heaters"] = SimpleNamespace(set_temperature=self.set_temperature)
         return unit, lane, lane2
 
     def test_spool_back_in_the_slot_is_loaded(self):
@@ -4134,8 +4142,10 @@ class TestAfcCFSHandleTailEnd:
         assert unit.afc.save_pos.call_count == 1
         assert lane.set_tool_unloaded.calls == [((), {"normal_toolchange": True, "gcmd": gcmd})]
         assert lane._load_state is False
-        assert unit.afc.save_vars.call_count == 1
         assert unit.afc.CHANGE_TOOL.calls == [((lane,), {"restore_pos": False, "gcmd": gcmd})]
+        assert not unit.afc.LANE_UNLOAD.called
+        assert not unit.afc.run_script.called
+        assert self.set_temperature.calls == [((self.heater, 240.0), {})]
         assert unit.afc.restore_pos.call_count == 1
         assert pause_resume.send_resume_command.call_count == 1
         assert unit.trace.events == [("refill", {"lane": "lane1", "slot": "A",
@@ -4143,14 +4153,120 @@ class TestAfcCFSHandleTailEnd:
         assert msgs(unit) == [
             ("info", "CFS lane1: tail from slot A used up, loading the new spool in it")]
 
-    def test_runout_lane_is_left_to_afc(self):
-        unit, lane, _ = self._unit(runout_lane="lane2")
+    def test_changes_to_the_runout_lane(self):
+        unit, lane, lane2 = self._unit(runout_lane="lane2")
+        unit.afc.park = True
+        unit.afc.park_cmd = "PARK"
+        steps = []
+        lane.set_tool_unloaded = lambda normal_toolchange, gcmd: steps.append("unloaded")
+        unit.afc.LANE_UNLOAD = lambda ejected, gcmd: steps.append(f"eject {ejected.name}")
+        unit.afc.move_z_pos = lambda z, label, wait_moves: steps.append(("lift", z, wait_moves))
+        unit.afc.run_script = lambda script, gcmd: steps.append(script)
+        unit.afc.CHANGE_TOOL = lambda loaded, restore_pos, gcmd: steps.append(
+            ("load", loaded.name, loaded.extruder_temp, restore_pos))
+        unit.afc.restore_pos = lambda gcmd: steps.append("back")
+        assert unit.handle_tail_end(lane, gcmd=MagicMock()) is True
+        assert steps == ["unloaded", "eject lane1", ("lift", 5.5, True), "PARK EXTRUDER=extruder",
+                         ("load", "lane2", 240.0, False),
+                         "AFC_SWAP_MAPPING FROM=lane1 TO=lane2", "back"]
+        assert not lane2.extruder_temp
+        assert unit.lane_not_ready.calls[0][0] == (lane,)
+        assert unit.afc.error.pause_resume.send_resume_command.call_count == 1
+        assert msgs(unit) == [("info", "CFS lane1: tail from slot A used up, loading lane2")]
+
+    @pytest.mark.parametrize("change", [
+        lambda lane2: setattr(lane2, "unit_obj", MagicMock()),
+        lambda lane2: setattr(lane2, "extruder_obj", CfsExtruder("extruder1")),
+    ], ids=["another kind of unit", "another toolhead"])
+    def test_other_runout_lanes_are_left_to_afc(self, change):
+        unit, lane, lane2 = self._unit(runout_lane="lane2")
+        change(lane2)
         assert unit.handle_tail_end(lane, gcmd=MagicMock()) is False
         assert unit.tail_in_gears is True
         assert lane.tail_pending is True                    # AFC skips the unload on it
         assert not lane.set_tool_unloaded.called
         assert not unit.afc.CHANGE_TOOL.called
         assert unit.afc.error.pause_resume.send_pause_command.call_count == 0
+
+    @pytest.mark.parametrize("own, sliced, load, end", [
+        ((0, 0), [], 240.0, 240.0),
+        ((None, 250), [], 240.0, 240.0),
+        ((250, None), [], 240.0, 240.0),
+        ((250, 250), [], 240.0, 240.0),
+        ((240, 250), [], 250.0, 250.0),
+        ((240, 225), [], 240.0, 225.0),
+        ((240, 250), [230, 230], 240.0, 240.0),
+        ((0, 0), [240, 255], 255.0, 255.0),
+        ((240, 250), [240], 250.0, 250.0),
+    ], ids=["none set", "only the new lane's", "only the old lane's", "same on both lanes",
+            "hotter lane", "cooler lane", "file has the same", "hotter in the file",
+            "file knows one lane"])
+    def test_temperature_after_a_change(self, own, sliced, load, end):
+        unit, lane, lane2 = self._unit(runout_lane="lane2")
+        lane.current_map, lane2.current_map = "T0", "T1"
+        lane.extruder_temp, lane2.extruder_temp = own
+        unit.afc.print_tool_temperatures = sliced
+        loads = []
+        unit.afc.CHANGE_TOOL = lambda loaded, restore_pos, gcmd: loads.append(
+            loaded.extruder_temp)
+        assert unit.handle_tail_end(lane, gcmd=MagicMock()) is True
+        assert loads == [load]
+        assert self.set_temperature.calls == [((self.heater, end), {})]
+        assert (lane.extruder_temp, lane2.extruder_temp) == own
+
+    def test_refill_keeps_the_print_temperature(self):
+        unit, lane, _ = self._unit(mask=0b0001)
+        lane.extruder_temp = 255
+        lane.current_map = "T0"
+        unit.afc.print_tool_temperatures = [250]
+        unit.handle_tail_end(lane, gcmd=MagicMock())
+        assert self.set_temperature.calls == [((self.heater, 240.0), {})]
+        assert lane.extruder_temp == 255
+
+    def test_sliced_temperatures_follow_the_lanes(self):
+        unit, lane, lane2 = self._unit(runout_lane="lane2")
+        lane.current_map, lane2.current_map = "T0", "T2"
+        sliced = [240, 210, 250]
+        unit.afc.print_tool_temperatures = sliced
+        unit.handle_tail_end(lane, gcmd=MagicMock())
+        assert unit.afc.print_tool_temperatures == [250, 210, 240]
+        assert sliced == [240, 210, 250]
+
+    @pytest.mark.parametrize("tool", [None, "NONE", "T", "Tx", "T7"])
+    def test_no_sliced_temperature(self, tool):
+        unit, lane, _ = self._unit()
+        lane.current_map = tool
+        unit.afc.print_tool_temperatures = [240, 250]
+        assert unit._sliced_temperature(lane) is None
+
+    def test_failed_swap_stays_paused(self):
+        unit, lane, _ = self._unit(runout_lane="lane2")
+        unit.afc.error.AFC_error = Recorder()
+        unit.afc.print_tool_temperatures = [240, 250]
+
+        def fail(script, gcmd):
+            unit.afc.error_state = True
+            raise CommandError("no such lane")
+        unit.afc.run_script = fail
+        gcmd = MagicMock()
+        assert unit.handle_tail_end(lane, gcmd=gcmd) is True
+        assert unit.afc.error.AFC_error.calls == [
+            (("CFS lane1: can't swap its T command with lane2: no such lane",),
+             {"pause": True, "gcmd": gcmd})]
+        assert unit.afc.print_tool_temperatures == [240, 250]
+        assert not unit.afc.restore_pos.called
+
+    def test_crashed_load_gives_the_lane_its_temperature_back(self):
+        unit, lane, lane2 = self._unit(runout_lane="lane2")
+        lane2.extruder_temp = 255
+
+        def crash(*args, **kwargs):
+            raise CommandError("boom")
+        unit.afc.CHANGE_TOOL = crash
+        with pytest.raises(CommandError):
+            unit.handle_tail_end(lane, gcmd=MagicMock())
+        assert lane2.extruder_temp == 255
+        assert self.set_temperature.calls == [((self.heater, 240.0), {})]
 
     def test_failed_load_stays_paused(self):
         unit, lane, _ = self._unit(mask=0b0001)
