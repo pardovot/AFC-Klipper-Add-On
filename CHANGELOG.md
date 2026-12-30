@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - `post_restore_macro` in `[AFC]`: a macro to run once the nozzle is back where the print left off after a toolchange or a resume, for example to push forward what a purge macro pulled back.
 
+### Fixed
+- CFS: the print went on without filament when the box stopped feeding because the buffer didn't get full (0x51). It now pauses, and a resume resets the box, as after a stuck spool.
+
 ## [12-29-2026]
 ### Fixed
 - CFS: a lane whose filament was extruded or pulled out by hand outside a print stayed marked as loaded, so the slot stayed red, a new spool was ignored and the next print ran without filament. It is now marked unloaded once neither the box nor the toolhead sensor sees filament.

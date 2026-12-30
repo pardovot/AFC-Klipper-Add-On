@@ -159,6 +159,7 @@ ST_RETRUDE_ERR2 = 0x13
 ST_RETRUDE_ERR7 = 0x1A
 ST_UPDATE_STATE = 0x30  # informational, not an error
 ST_RUNOUT = 0x50        # GET_BOX_STATE in print mode: the active slot's inlet is empty
+ST_BUFFER_NOT_FULL = 0x51  # print mode: fed for 10 s without filling the buffer, refill stopped
 ST_ENWIND = 0x52        # print mode: the loaded spool is stuck or tangled, refill stopped
 
 STATUS_NAMES = {
@@ -175,6 +176,7 @@ STATUS_NAMES = {
     ST_RETRUDE_ERR7: "RETRUDE_ERR7",
     ST_UPDATE_STATE: "UPDATE_STATE",
     ST_RUNOUT: "RUNOUT",
+    ST_BUFFER_NOT_FULL: "BUFFER_NOT_FULL",
     ST_ENWIND: "ENWIND",
 }
 
@@ -1472,8 +1474,8 @@ class afcCFS(afcUnit):
         self._last_heartbeat = 0.0
         self._last_request = 0.0
         self._boot_wait_done = False
-        # Lane whose stuck spool (enwind) paused the print, until the resume recovers it
-        self._enwind_lane: Optional[str] = None
+        # Lane whose box stopped feeding and paused the print, until the resume recovers it
+        self._feed_stopped_lane: Optional[str] = None
         # While a tail is printed: when the hub path was first seen clear of it, and whether the
         # box has been readied for a spool put back in
         self._tail_clear_since: Optional[float] = None
@@ -2056,7 +2058,7 @@ class afcCFS(afcUnit):
                 if not self.bus.operation_active:
                     status = self.read_box_status()
                     self._clear_error_outside_print(status)
-                    self._check_enwind(status, gcmd="callback")
+                    self._check_feed_stopped(status, gcmd="callback")
                     self._keep_print_mode()
             if not self.bus.operation_active:
                 mask = self.read_material_mask()
@@ -2138,48 +2140,51 @@ class afcCFS(afcUnit):
         self.logger.info(f"CFS {self.name}: box is idle while {lane.name} is loaded in the "
                          f"toolhead, {decision}")
 
-    def _check_enwind(self, status: Optional[int], *, gcmd: AFCGcmd) -> None:
+    def _check_feed_stopped(self, status: Optional[int], *, gcmd: AFCGcmd) -> None:
         """
-        Pause the print when the box reports the loaded spool stuck or tangled. The box stops
-        refilling the buffer until it is reset, so the print would run dry. before_resume
-        recovers it.
+        Pause the print when the box reports the loaded spool stuck or tangled, or the buffer
+        not getting full. Either way it stops refilling the buffer until it is reset, so the
+        print would run dry. before_resume recovers it.
 
         :param status: GET_BOX_STATE status, or None
         :param gcmd: command context the pause is run through
         """
         if not self.afc.function.in_print():
-            self._enwind_lane = None         # print over: nothing left to recover
+            self._feed_stopped_lane = None   # print over: nothing left to recover
             return
         lane = self.loaded_lane()
-        if (status != P.ST_ENWIND
+        if (status not in (P.ST_ENWIND, P.ST_BUFFER_NOT_FULL)
             or lane is None
-            or self._enwind_lane is not None):
+            or self._feed_stopped_lane is not None):
             return
-        self._enwind_lane = lane.name
-        self._lane_trace(lane, "enwind")
-        msg = (f"CFS {lane.name} (slot {P.slot_letter(lane.index)}): the spool is stuck or "
-               f"tangled. Free it so it turns freely, then resume: the box is reset and the "
-               f"nozzle purged first")
+        self._feed_stopped_lane = lane.name
+        self._lane_trace(lane, "feed_stopped", status=P.status_name(status))
+        cause = ("the spool is stuck or tangled. Free it so it turns freely"
+                 if status == P.ST_ENWIND
+                 else "the box fed filament but the buffer didn't get full. Check that the buffer "
+                      "moves freely and no filament has come out of the tubes")
+        msg = (f"CFS {lane.name} (slot {P.slot_letter(lane.index)}): {cause}, then resume: the "
+               f"box is reset and the nozzle purged first")
         self.afc.error.AFC_error(msg, pause=True, gcmd=gcmd)
 
     def before_resume(self, gcmd: AFCGcmd) -> None:
         """
-        After an enwind pause: idle then print mode again, like stock's retry, so the box
-        refills the buffer, then AFC's poop/wipe so what oozed while paused stays out of the
-        print.
+        After a _check_feed_stopped pause: idle then print mode again, like stock's retry, so
+        the box refills the buffer, then AFC's poop/wipe so what oozed while paused stays out of
+        the print.
 
         :param gcmd: command context the purge is run through
         """
-        if self._enwind_lane is None:
+        if self._feed_stopped_lane is None:
             return
-        lane = self.lanes.get(self._enwind_lane)
-        self._enwind_lane = None
+        lane = self.lanes.get(self._feed_stopped_lane)
+        self._feed_stopped_lane = None
         if lane is None:
             return
         self.set_box_mode(P.MODE_IDLE)
         self.set_box_mode(P.MODE_PRINT, P.slot_bit(lane.index))
-        self._lane_trace(lane, "enwind_recovered")
-        self.logger.info(f"CFS {lane.name}: box reset after the stuck spool, purging")
+        self._lane_trace(lane, "feed_recovered")
+        self.logger.info(f"CFS {lane.name}: box reset after it stopped feeding, purging")
         self.afc.do_poop_kick_wipe(lane, lane.extruder_obj, gcmd=gcmd)
 
     def _mirror_presence(self, mask: int, *, gcmd: AFCGcmd) -> None:

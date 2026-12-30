@@ -2853,13 +2853,13 @@ class TestAfcCFSPoll:
         unit._poll(500.0)
         assert not unit._clear_error_outside_print.called
 
-    def test_box_state_goes_to_the_enwind_check(self):
+    def test_box_state_goes_to_the_feed_stopped_check(self):
         unit, _ = self._unit()
-        unit._check_enwind = Recorder()
+        unit._check_feed_stopped = Recorder()
         unit.box._queues[P.GET_BOX_STATE] = [frame(P.GET_BOX_STATE, bytes.fromhex("1c1e1004"),
                                                    status=P.ST_ENWIND)]
         unit._poll(500.0)
-        assert unit._check_enwind.calls == [((P.ST_ENWIND,), {"gcmd": "callback"})]
+        assert unit._check_feed_stopped.calls == [((P.ST_ENWIND,), {"gcmd": "callback"})]
 
     def test_box_state_goes_to_the_print_mode_check(self):
         unit, _ = self._unit()
@@ -3384,7 +3384,7 @@ class TestAfcCFSClearErrorOutsidePrint:
         assert msgs(unit) == [("debug", "CFS CFS_1: box reports RUNOUT outside a print, "
                                         "resetting its mode")]
 
-class TestAfcCFSCheckEnwind:
+class TestAfcCFSCheckFeedStopped:
     def _unit(self):
         unit, lanes = unit_with(lanes=(1, 2))
         unit.online = True
@@ -3398,39 +3398,52 @@ class TestAfcCFSCheckEnwind:
     def test_enwind_pauses_the_print(self):
         unit, lane = self._unit()
         gcmd = MagicMock()
-        unit._check_enwind(P.ST_ENWIND, gcmd=gcmd)
-        assert unit._enwind_lane == "lane2"
-        assert unit.trace.events == [("enwind", {"lane": "lane2", "slot": "B"})]
+        unit._check_feed_stopped(P.ST_ENWIND, gcmd=gcmd)
+        assert unit._feed_stopped_lane == "lane2"
+        assert unit.trace.events == [("feed_stopped", {"lane": "lane2", "slot": "B",
+                                                       "status": "ENWIND"})]
         msg = ("CFS lane2 (slot B): the spool is stuck or tangled. Free it so it turns freely, "
                "then resume: the box is reset and the nozzle purged first")
         assert unit.afc.error.AFC_error.calls == [((msg,), {"pause": True, "gcmd": gcmd})]
 
+    def test_buffer_not_full_pauses_the_print(self):
+        unit, lane = self._unit()
+        gcmd = MagicMock()
+        unit._check_feed_stopped(P.ST_BUFFER_NOT_FULL, gcmd=gcmd)
+        assert unit._feed_stopped_lane == "lane2"
+        assert unit.trace.events == [("feed_stopped", {"lane": "lane2", "slot": "B",
+                                                       "status": "BUFFER_NOT_FULL"})]
+        msg = ("CFS lane2 (slot B): the box fed filament but the buffer didn't get full. Check "
+               "that the buffer moves freely and no filament has come out of the tubes, then "
+               "resume: the box is reset and the nozzle purged first")
+        assert unit.afc.error.AFC_error.calls == [((msg,), {"pause": True, "gcmd": gcmd})]
+
     def test_reported_once(self):
         unit, _ = self._unit()
-        unit._check_enwind(P.ST_ENWIND, gcmd=MagicMock())
-        unit._check_enwind(P.ST_ENWIND, gcmd=MagicMock())
+        unit._check_feed_stopped(P.ST_ENWIND, gcmd=MagicMock())
+        unit._check_feed_stopped(P.ST_ENWIND, gcmd=MagicMock())
         assert unit.afc.error.AFC_error.call_count == 1
 
     @pytest.mark.parametrize("status", [None, P.ST_OK, P.ST_EXTRUDE_ERR8])
     def test_other_status(self, status):
         unit, _ = self._unit()
-        unit._check_enwind(status, gcmd=MagicMock())
-        assert unit._enwind_lane is None
+        unit._check_feed_stopped(status, gcmd=MagicMock())
+        assert unit._feed_stopped_lane is None
         assert not unit.afc.error.AFC_error.called
 
     def test_nothing_loaded_from_this_box(self):
         unit, lane = self._unit()
         lane.tool_loaded = False
-        unit._check_enwind(P.ST_ENWIND, gcmd=MagicMock())
-        assert unit._enwind_lane is None
+        unit._check_feed_stopped(P.ST_ENWIND, gcmd=MagicMock())
+        assert unit._feed_stopped_lane is None
         assert not unit.afc.error.AFC_error.called
 
-    def test_outside_a_print_forgets_the_enwind(self):
+    def test_outside_a_print_forgets_the_stop(self):
         unit, _ = self._unit()
-        unit._enwind_lane = "lane2"
+        unit._feed_stopped_lane = "lane2"
         unit.afc.function.in_print.return_value = False
-        unit._check_enwind(P.ST_ENWIND, gcmd=MagicMock())
-        assert unit._enwind_lane is None
+        unit._check_feed_stopped(P.ST_ENWIND, gcmd=MagicMock())
+        assert unit._feed_stopped_lane is None
         assert not unit.afc.error.AFC_error.called
 
 
@@ -3449,21 +3462,21 @@ class TestAfcCFSBeforeResume:
 
     def test_resets_the_box_and_purges(self):
         unit, lane = self._unit()
-        unit._enwind_lane = "lane2"
+        unit._feed_stopped_lane = "lane2"
         gcmd = MagicMock()
         unit.before_resume(gcmd)
         assert unit.box.keys() == [(1, P.SET_BOX_MODE, b"\x00\x01"),
                                    (1, P.SET_BOX_MODE, b"\x02\x00")]
         assert unit.afc.do_poop_kick_wipe.calls == [((lane, lane.extruder_obj), {"gcmd": gcmd})]
-        assert unit._enwind_lane is None
-        assert unit.trace.events == [("enwind_recovered", {"lane": "lane2", "slot": "B"})]
-        assert msgs(unit) == [("info", "CFS lane2: box reset after the stuck spool, purging")]
+        assert unit._feed_stopped_lane is None
+        assert unit.trace.events == [("feed_recovered", {"lane": "lane2", "slot": "B"})]
+        assert msgs(unit) == [("info", "CFS lane2: box reset after it stopped feeding, purging")]
 
     def test_lane_no_longer_on_this_box(self):
         unit, _ = self._unit()
-        unit._enwind_lane = "lane9"
+        unit._feed_stopped_lane = "lane9"
         unit.before_resume(MagicMock())
-        assert unit._enwind_lane is None
+        assert unit._feed_stopped_lane is None
         assert unit.box.sent == []
         assert not unit.afc.do_poop_kick_wipe.called
 
