@@ -5969,6 +5969,7 @@ class TestAfcCFSApplyLaneState:
         assert unit.lane_not_ready.calls == [((lane,), {"gcmd": gcmd})]
         assert unit.ensure_print_mode.calls == [((lane,), {})]
         assert not unit.lane_tool_loaded.called
+        assert lane.status == AFCLaneState.TOOLED
 
     def test_empty_slot_while_the_extruder_holds_another_lane(self):
         unit, lane = self._unit()
@@ -5996,6 +5997,7 @@ class TestAfcCFSApplyLaneState:
         assert unit.apply_lane_state(lane, True, gcmd=gcmd) == "FILAMENT PRESENT in ToolHead"
         assert unit.ensure_print_mode.calls == [((lane,), {})]
         assert unit.lane_tool_loaded.called and not unit.lane_tool_loaded_idle.called
+        assert lane.status == AFCLaneState.TOOLED           # else AFC ignores a runout on it
 
     def test_loaded_but_not_the_current_tool(self):
         unit, lane = self._unit()
@@ -6004,12 +6006,15 @@ class TestAfcCFSApplyLaneState:
         unit.afc.current = "lane5"
         assert unit.apply_lane_state(lane, True, gcmd=MagicMock()) == "FILAMENT PRESENT in ToolHead"
         assert unit.lane_tool_loaded_idle.called and not unit.lane_tool_loaded.called
+        assert lane.status == AFCLaneState.TOOLED
 
     def test_extruder_holds_another_lane(self):
         unit, lane = self._unit()
+        lane.status = AFCLaneState.NONE
         lane.tool_loaded = True
         lane.extruder_obj.lane_loaded = "lane2"
         assert unit.apply_lane_state(lane, True, gcmd=MagicMock()) == "FILAMENT PRESENT"
+        assert lane.status == AFCLaneState.NONE
         assert not unit.ensure_print_mode.called
 
     def test_no_extruder(self):

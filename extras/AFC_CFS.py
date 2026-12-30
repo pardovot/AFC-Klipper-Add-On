@@ -3565,7 +3565,8 @@ class afcCFS(afcUnit):
 
     def apply_lane_state(self, cur_lane: AFCLane, present: bool, *, gcmd: AFCGcmd) -> str:
         """
-        Set a lane's presence and LEDs from the box's sensor.
+        Set a lane's presence, status and LEDs from the box's sensor. The status isn't restored
+        from the saved variables, and AFC ignores a runout on a lane without one.
 
         :param cur_lane: lane to act on
         :param present: a spool is in the slot
@@ -3577,6 +3578,8 @@ class afcCFS(afcUnit):
         in_toolhead = (cur_lane.tool_loaded
                        and cur_lane.extruder_obj is not None
                        and cur_lane.extruder_obj.lane_loaded == cur_lane.name)
+        if in_toolhead:
+            cur_lane.status = AFCLaneState.TOOLED
         if not present:
             self.lane_not_ready(cur_lane, gcmd=gcmd)
             if in_toolhead:
