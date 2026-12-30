@@ -320,7 +320,7 @@ class afcError:
             self.set_error_state(False)
             # Restore position if the printer is homed, otherwise leave it where it is
             if self.afc.function.is_homed(for_move=True):
-                self.afc.restore_pos(False)
+                self.afc.restore_pos(False, gcmd=gcmd)
             self.pause = False
 
         self.logger.debug(

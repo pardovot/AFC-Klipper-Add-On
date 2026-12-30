@@ -167,6 +167,7 @@ def _make_afc():
     obj.kick = False
     obj.kick_cmd = None
     obj.post_load_macro = None
+    obj.post_restore_macro = None
     obj.afcDeltaTime = MagicMock()
     obj.toolhead = MagicMock()
     obj.error = MagicMock()
@@ -3552,6 +3553,7 @@ def _make_afc_for_restore_pos():
     obj.extrude_factor = 1.0
     obj.position_saved = True
     obj.current_state = State.IDLE
+    obj.post_restore_macro = None
     obj.move_z_pos = MagicMock(return_value=3.34)
     return obj
 
@@ -3562,7 +3564,7 @@ class TestRestorePos:
         gcode_move state restored below (checked separately) keeps full precision."""
         obj = _make_afc_for_restore_pos()
 
-        obj.restore_pos(move_z_first=False)
+        obj.restore_pos(move_z_first=False, gcmd=MagicMock())
 
         expected = (
             "Restoring Position [165.174093, 256.300679, 3.071531, 2882.80022]"
@@ -3583,7 +3585,7 @@ class TestRestorePos:
         unrounded, proving the rounding is scoped to the log message only."""
         obj = _make_afc_for_restore_pos()
 
-        obj.restore_pos(move_z_first=False)
+        obj.restore_pos(move_z_first=False, gcmd=MagicMock())
 
         assert obj.gcode_move.base_position[:3] == [-0.075907456, 0.072678123, 0.0]
         assert obj.gcode_move.homing_position == [0.0, 0.0, 0.0, 0.0]
@@ -3599,7 +3601,7 @@ class TestRestorePos:
         computed independently of restore_pos's own formula."""
         obj = _make_afc_for_restore_pos()
 
-        obj.restore_pos(move_z_first=False)
+        obj.restore_pos(move_z_first=False, gcmd=MagicMock())
 
         # e_diff = new gcode last_position[3] (100.0, untouched by xy-only restore)
         # minus saved last_gcode_position[3] (2882.80021999998)
@@ -3610,7 +3612,7 @@ class TestRestorePos:
         """Covers the move_z_first=True branch: z is moved via move_z_pos before xy."""
         obj = _make_afc_for_restore_pos()
 
-        obj.restore_pos(move_z_first=True)
+        obj.restore_pos(move_z_first=True, gcmd=MagicMock())
 
         obj.move_z_pos.assert_called_once_with(
             obj.last_gcode_position[2] + obj.z_hop, "restore_pos"
@@ -3621,7 +3623,7 @@ class TestRestorePos:
         """Covers the move_z_first=False branch: move_z_pos is never called."""
         obj = _make_afc_for_restore_pos()
 
-        obj.restore_pos(move_z_first=False)
+        obj.restore_pos(move_z_first=False, gcmd=MagicMock())
 
         obj.move_z_pos.assert_not_called()
 
@@ -3631,11 +3633,38 @@ class TestRestorePos:
         obj.position_saved = True
         obj.position_saved_for_pause = True
 
-        obj.restore_pos(move_z_first=False)
+        obj.restore_pos(move_z_first=False, gcmd=MagicMock())
 
         assert obj.current_state == State.IDLE
         assert obj.position_saved is False
         assert obj.position_saved_for_pause is False
+
+    def test_post_restore_macro_runs_once_back_at_the_part(self):
+        """The macro runs after the last move, with the saved position already released."""
+        obj = _make_afc_for_restore_pos()
+        obj.post_restore_macro = "AFC_TEST"
+        gcmd = MagicMock()
+        seen = []
+
+        def record(script, gcmd):
+            seen.append((script, gcmd, list(obj.gcode_move.last_position[:3]),
+                         obj.gcode_move.move_with_transform.call_count, obj.position_saved))
+
+        obj.run_script = record
+
+        obj.restore_pos(move_z_first=False, gcmd=gcmd)
+
+        assert seen == [("AFC_TEST", gcmd, obj.last_gcode_position[:3], 2, False)]
+
+    def test_post_restore_macro_not_run_without_a_saved_position(self):
+        obj = _make_afc_for_restore_pos()
+        obj.post_restore_macro = "AFC_TEST"
+        obj.position_saved = False
+        obj.run_script = MagicMock()
+
+        obj.restore_pos(gcmd=MagicMock())
+
+        obj.run_script.assert_not_called()
 
     def test_logs_resume_checkpoints_via_log_toolhead_pos(self):
         """restore_pos logs three checkpoints via function.log_toolhead_pos as it
@@ -3648,7 +3677,7 @@ class TestRestorePos:
         position_saved_before = obj.position_saved
         in_toolchange_before = obj.in_toolchange
 
-        obj.restore_pos(move_z_first=False)
+        obj.restore_pos(move_z_first=False, gcmd=MagicMock())
 
         calls = obj.function.log_toolhead_pos.call_args_list
         assert calls[0].args[0] == "Resume initial pos: "
@@ -3671,7 +3700,7 @@ class TestRestorePos:
         last_position_before = list(obj.gcode_move.last_position)
         base_position_before = list(obj.gcode_move.base_position)
 
-        obj.restore_pos(move_z_first=False)
+        obj.restore_pos(move_z_first=False, gcmd=MagicMock())
 
         assert obj.position_saved is False
         assert obj.current_state == State.IDLE
@@ -3696,7 +3725,7 @@ class TestRestorePos:
         obj = _make_afc_for_restore_pos()
         obj.position_saved = False
 
-        obj.restore_pos(move_z_first=True)
+        obj.restore_pos(move_z_first=True, gcmd=MagicMock())
 
         obj.move_z_pos.assert_not_called()
         obj.gcode_move.move_with_transform.assert_not_called()
@@ -3709,7 +3738,7 @@ class TestRestorePos:
         obj.error_state = False
         obj.function.is_paused.return_value = False
 
-        obj.restore_pos(move_z_first=False)
+        obj.restore_pos(move_z_first=False, gcmd=MagicMock())
 
         expected = (
             f"Not restoring position, Error State: {obj.error_state}, "

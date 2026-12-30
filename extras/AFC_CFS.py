@@ -2604,7 +2604,7 @@ class afcCFS(afcUnit):
                          f"spool in it")
         self.afc.CHANGE_TOOL(lane, restore_pos=False, gcmd=gcmd)
         if not self.afc.error_state:
-            self.afc.restore_pos()
+            self.afc.restore_pos(gcmd=gcmd)
             self.afc.error.pause_resume.send_resume_command()
         return True
 

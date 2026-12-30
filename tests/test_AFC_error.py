@@ -1040,7 +1040,7 @@ class TestCmdAfcResume:
         err.set_error_state = MagicMock()
         err.pause = True
         err.cmd_AFC_RESUME(gcmd)
-        afc.restore_pos.assert_called_once_with(False)
+        afc.restore_pos.assert_called_once_with(False, gcmd=gcmd)
         assert err.pause is False
 
     def test_paused_with_position_saved_calls_restore_pos(self):
@@ -1059,7 +1059,7 @@ class TestCmdAfcResume:
         err.set_error_state = MagicMock()
         err.pause = True
         err.cmd_AFC_RESUME(gcmd)
-        afc.restore_pos.assert_called_once_with(False)
+        afc.restore_pos.assert_called_once_with(False, gcmd=gcmd)
         assert err.pause is False
 
     def test_paused_with_temp_is_paused_alone_calls_restore_pos(self):
@@ -1080,7 +1080,7 @@ class TestCmdAfcResume:
         err.set_error_state = MagicMock()
         err.pause = True
         err.cmd_AFC_RESUME(gcmd)
-        afc.restore_pos.assert_called_once_with(False)
+        afc.restore_pos.assert_called_once_with(False, gcmd=gcmd)
         assert err.pause is False
 
     def test_paused_without_error_or_saved_position_skips_restore_pos(self):

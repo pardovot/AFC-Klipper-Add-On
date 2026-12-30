@@ -5,6 +5,10 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [12-30-2026]
+### Added
+- `post_restore_macro` in `[AFC]`: a macro to run once the nozzle is back where the print left off after a toolchange or a resume, for example to push forward what a purge macro pulled back.
+
 ## [12-29-2026]
 ### Fixed
 - CFS: a lane whose filament was extruded or pulled out by hand outside a print stayed marked as loaded, so the slot stayed red, a new spool was ignored and the next print ran without filament. It is now marked unloaded once neither the box nor the toolhead sensor sees filament.

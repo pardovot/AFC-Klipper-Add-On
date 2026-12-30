@@ -1588,7 +1588,7 @@ class afcFunction:
                     if not self.afc.error_state:
                         self.afc.logger.info(
                             "Lane {} unloaded successfully for iteration {}/{}".format(lane, i + 1, iterations))
-                        self.afc.restore_pos()
+                        self.afc.restore_pos(gcmd=gcmd)
                     else:
                         self.afc.logger.error("Failed to unload lane {} at iteration {}".format(lane, i + 1))
                         self.afc.error.reset_failure()
@@ -2576,7 +2576,7 @@ class afcFunction:
                 # The full load enabled the buffer; keep it off until calibration ends
                 if self.stn_calibration_buffer_off:
                     lane.disable_buffer()
-                self.afc.restore_pos()
+                self.afc.restore_pos(gcmd=gcmd)
                 # Following command is needed just in case someone has AFC setup to restore temperature
                 # after loading/unloading
                 self._check_and_set_temp_for_calibration_lane(lane, prompt)

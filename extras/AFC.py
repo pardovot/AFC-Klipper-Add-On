@@ -255,6 +255,7 @@ class afc:
 
         self.post_load_macro        = config.get("post_load_macro", None)
         self.post_unload_macro      = config.get("post_unload_macro", None)
+        self.post_restore_macro: Optional[str] = config.get("post_restore_macro", None)
 
         self.form_tip               = config.getboolean("form_tip", False)          # Set to True to tip forming when unloading lanes
         self.form_tip_cmd           = config.get('form_tip_cmd', None)              # Macro to use when tip forming. Change macro name if you would like to use your own tip forming macro
@@ -1334,12 +1335,14 @@ class afc:
                 f"in toolchange: {self.in_toolchange}, POS: "
             )
 
-    def restore_pos(self, move_z_first=True):
+    def restore_pos(self, move_z_first: bool = True, *, gcmd: AFCGcmd) -> None:
         """
         restore_pos function restores the previous saved position, speed and coord type. The resume uses
-        the z_hop value to lift, move to previous x,y coords, then lower to saved z position.
+        the z_hop value to lift, move to previous x,y coords, then lower to saved z position. Runs
+        post_restore_macro once there.
 
         :param move_z_first: Enable to move z before moving x,y
+        :param gcmd: command context post_restore_macro is run through
         """
         # Only restore position if a valid position was saved, otherwise just return
         if not self.position_saved:
@@ -1402,6 +1405,9 @@ class afc:
         self.current_state = State.IDLE
         self.position_saved           = False
         self.position_saved_for_pause = False
+
+        if self.post_restore_macro is not None:
+            self.run_script(self.post_restore_macro, gcmd=gcmd)
 
     def save_vars(self):
         """
@@ -2986,7 +2992,7 @@ class afc:
                     and not self.error_state):
                     if (restore_pos
                         and not self.function.is_paused()):
-                        self.restore_pos()
+                        self.restore_pos(gcmd=gcmd)
                     total_time = self.afcDeltaTime.log_total_time("Total change time:")
                     if self.afc_stats is not None:
                         self.afc_stats.average_toolchange_time.average_time(total_time)

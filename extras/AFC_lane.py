@@ -1216,7 +1216,7 @@ class AFCLane:
                 change_lane.unit_obj.lane_tool_loaded(change_lane, gcmd=gcmd)
 
             # Resume pos
-            self.afc.restore_pos()
+            self.afc.restore_pos(gcmd=gcmd)
             # Resume with manual issued command
             self.afc.error.pause_resume.send_resume_command()
             # Set LED to not ready
