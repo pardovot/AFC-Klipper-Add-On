@@ -4868,6 +4868,7 @@ class TestAfcCFSCmdToolLoad:
             return result
         unit.attempt_results = [(True, "loaded")]
         unit._load_attempt = attempt
+        unit.tail_in_gears = False
         return unit, lane
 
     def test_loads(self):
@@ -4944,9 +4945,27 @@ class TestAfcCFSCmdToolLoad:
         assert unit.tail_in_gears is False
         assert ("tail_push", {"lane": "lane1", "slot": "A", "length": 30.0}) in unit.trace.events
 
+    def test_only_the_first_load_after_a_restart_pushes(self):
+        unit, (lane,) = unit_with()
+        unit.afc.units = {"CFS_1": unit}
+        unit.afc.move_e_pos = Recorder()
+        unit._push_tail_out(lane)
+        unit._push_tail_out(lane)
+        assert [call[0] for call in unit.afc.move_e_pos.calls] == [(30.0, 10.0, "CFS tail push")]
+
+    def test_a_tail_in_another_toolhead_stays(self):
+        unit, lane = self._unit()
+        other, (other_lane,) = unit_with(name="CFS_2")
+        other_lane.extruder_obj = SimpleNamespace()
+        unit.afc.units = {"CFS_1": unit, "CFS_2": other}
+        unit._push_tail_out(lane)
+        assert not unit.afc.move_e_pos.called
+        assert other.tail_in_gears is True
+
     def test_pushes_out_the_tail_of_another_box(self):
         unit, lane = self._unit()
-        other, _ = unit_with(name="CFS_2")
+        other, (other_lane,) = unit_with(name="CFS_2")
+        other_lane.extruder_obj = lane.extruder_obj
         other.tail_in_gears = True
         unit.afc.units = {"CFS_1": unit, "CFS_2": other}
         unit.cmd_AFC_CFS_TOOL_LOAD(lane, gcmd())

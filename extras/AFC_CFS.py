@@ -1488,8 +1488,9 @@ class afcCFS(afcUnit):
         # box has been readied for a spool put back in
         self._tail_clear_since: Optional[float] = None
         self._tail_rearmed = False
-        # True from a tail leaving the toolhead sensor until its end is pushed out of the gears
-        self.tail_in_gears = False
+        # True from a tail leaving the toolhead sensor until its end is pushed out of the gears.
+        # A restart can't tell, so the first load pushes too, which moves nothing if they are empty
+        self.tail_in_gears = True
         # Per loaded lane: since when no sensor sees its filament, see _unload_missing_filament
         self._filament_gone_since: Dict[str, float] = {}
         # While a tail is printed: since when the toolhead sensor is empty
@@ -2798,13 +2799,15 @@ class afcCFS(afcUnit):
 
     def _push_tail_out(self, lane: AFCLane) -> None:
         """
-        After a runout, push the end of the tail out of the extruder gears before new filament
-        comes. The tail may be from another box on the same toolhead.
+        After a runout or a restart, push the end of the tail out of the extruder gears before new
+        filament comes. The tail may be from another box on the same toolhead.
 
         :param lane: lane about to be loaded
         """
         units = [unit for unit in self.afc.units.values()
-                 if isinstance(unit, afcCFS) and unit.tail_in_gears]
+                 if isinstance(unit, afcCFS) and unit.tail_in_gears
+                 and any(other.extruder_obj is lane.extruder_obj
+                         for other in unit.lanes.values())]
         if not units:
             return
         self._lane_trace(lane, "tail_push", length=TAIL_PUSH_LENGTH)
