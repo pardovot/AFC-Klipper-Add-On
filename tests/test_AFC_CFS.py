@@ -3480,6 +3480,33 @@ class TestAfcCFSBeforeResume:
         assert unit.box.sent == []
         assert not unit.afc.do_poop_kick_wipe.called
 
+    def _empty_toolhead(self):
+        unit, lane = self._unit()
+        unit.afc.error_state = True
+        unit.afc.function.get_current_extruder_obj = lambda: lane.extruder_obj
+        lane.extruder_obj.lane_loaded = None
+        unit._toolhead_sensor_shows_empty = Recorder(result=True)
+        return unit, lane
+
+    def test_refused_after_an_error_with_an_empty_toolhead(self):
+        unit, _ = self._empty_toolhead()
+        with pytest.raises(Exception, match="No filament in the toolhead"):
+            unit.before_resume(MagicMock())
+
+    @pytest.mark.parametrize("change", [
+        lambda unit, lane: setattr(unit.afc, "error_state", False),
+        lambda unit, lane: setattr(lane.extruder_obj, "lane_loaded", lane.name),
+        lambda unit, lane: setattr(unit, "_toolhead_sensor_shows_empty", Recorder(result=False)),
+        lambda unit, lane: setattr(unit.afc.function, "get_current_extruder_obj",
+                                   lambda: SimpleNamespace(lane_loaded=None)),
+        lambda unit, lane: setattr(unit.afc.function, "get_current_extruder_obj", lambda: None),
+    ], ids=["no error", "lane loaded", "sensor sees filament", "other toolhead", "no toolhead"])
+    def test_not_refused(self, change):
+        unit, lane = self._empty_toolhead()
+        change(unit, lane)
+        unit.before_resume(MagicMock())
+        assert unit.box.sent == []
+
 
 class TestAfcCFSMirrorPresence:
     def test_traces_changes_and_updates_lanes(self):

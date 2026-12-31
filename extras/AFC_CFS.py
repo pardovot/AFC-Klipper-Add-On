@@ -2184,12 +2184,15 @@ class afcCFS(afcUnit):
 
     def before_resume(self, gcmd: AFCGcmd) -> None:
         """
-        After a _check_feed_stopped pause: idle then print mode again, like stock's retry, so
-        the box refills the buffer, then AFC's poop/wipe so what oozed while paused stays out of
-        the print.
+        Refuse a resume without filament. After a _check_feed_stopped pause: idle then print mode
+        again, like stock's retry, so the box refills the buffer, then AFC's poop/wipe so what
+        oozed while paused stays out of the print.
 
         :param gcmd: command context the purge is run through
         """
+        if self._error_left_toolhead_empty():
+            raise self.printer.command_error(
+                "No filament in the toolhead. Load a lane with its T command, then resume")
         if self._feed_stopped_lane is None:
             return
         lane = self.lanes.get(self._feed_stopped_lane)
@@ -2201,6 +2204,22 @@ class afcCFS(afcUnit):
         self._lane_trace(lane, "feed_recovered")
         self.logger.info(f"CFS {lane.name}: box reset after it stopped feeding, purging")
         self.afc.do_poop_kick_wipe(lane, lane.extruder_obj, gcmd=gcmd)
+
+    def _error_left_toolhead_empty(self) -> bool:
+        """
+        Whether the print is paused by an error, like a failed load or a runout with nothing to go
+        on with, and there is still no filament in the active toolhead. The load isn't repeated by
+        a resume, so the print would go on without filament.
+
+        :return bool: True if a lane has to be loaded first
+        """
+        if not self.afc.error_state:
+            return False
+        extruder = self.afc.function.get_current_extruder_obj()
+        lane = next((lane for lane in self.lanes.values() if lane.extruder_obj is extruder), None)
+        return bool(lane is not None
+                    and not extruder.lane_loaded
+                    and self._toolhead_sensor_shows_empty(lane))
 
     def _mirror_presence(self, mask: int, *, gcmd: AFCGcmd) -> None:
         """

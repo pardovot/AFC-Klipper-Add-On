@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - CFS: filament left in the toolhead without a spool behind it was only known as a tail until a restart, and not at all when the spool was taken out between prints. The next print then paused at its end instead of refilling or changing to the runout lane.
 - CFS: a print went on at the material's default temperature after a runout. It now keeps its temperature, or changes to the new lane's when both lanes have one and they differ. The nozzle parks before it heats.
 - CFS: after a restart the new filament ran into the end of an old one still in the extruder. The first load now pushes it 30 mm further too.
+- CFS: a resume after a failed load or a runout with nothing to go on with printed without filament. It is now refused until a lane is loaded.
 
 ## [12-29-2026]
 ### Fixed
